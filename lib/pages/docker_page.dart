@@ -1,7 +1,11 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:provider/provider.dart';
 
 import '../dsm/dsm_client.dart';
+import '../docker/docker_icons.dart';
 import '../dsm/models.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
@@ -77,7 +81,7 @@ class _DockerPageState extends State<DockerPage> {
       });
       await _load();
     } on DsmException catch (e) {
-      if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+      if (mounted) showErrorToast(context, e.message);
     } finally {
       if (mounted) setState(() => _busy.remove(container.name));
     }
@@ -111,6 +115,7 @@ class _DockerPageState extends State<DockerPage> {
             final prefix = mirror.text.trim().replaceAll(RegExp(r'/+$'), '');
             if (repo.isEmpty) return;
             await state.setDockerMirror(prefix);
+            if (!mounted) return;
             if (prefix.isNotEmpty && !repo.split('/').first.contains('.')) {
               repo = '$prefix/$repo';
             }
@@ -120,7 +125,7 @@ class _DockerPageState extends State<DockerPage> {
               if (mounted) showToast(context, '已开始拉取 $repo:$imageTag');
               await _load();
             } on DsmException catch (e) {
-              if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+              if (mounted) showErrorToast(context, e.message);
             }
           },
           child: const Text('开始拉取'),
@@ -160,7 +165,7 @@ class _DockerPageState extends State<DockerPage> {
                 itemBuilder: (context, index) {
                   final image = _images[index];
                   return ListTile(
-                    leading: Icon(Icons.inventory_2_rounded, color: context.colors.primary),
+                    leading: DockerIconWidget(name: image.displayName, image: image.displayName, active: true),
                     title: Text(image.displayName, maxLines: 1, overflow: TextOverflow.ellipsis),
                     subtitle: Text(formatBytes(image.size), style: context.texts.labelSmall),
                     onTap: () => Navigator.pop(context, image),
@@ -270,7 +275,7 @@ class _DockerPageState extends State<DockerPage> {
               if (mounted) showToast(context, '已创建 $containerName');
               await _load();
             } on DsmException catch (e) {
-              if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+              if (mounted) showErrorToast(context, e.message);
             }
           },
           child: const Text('创建容器'),
@@ -288,6 +293,124 @@ class _DockerPageState extends State<DockerPage> {
     hostPath.dispose();
     containerPath.dispose();
     env.dispose();
+  }
+
+  /// 容器详情：从 get 接口补全挂载、命令等信息后展示。
+  Future<void> _showDetail(DockerContainer container) async {
+    final service = context.read<AppState>().service;
+    if (service == null) return;
+    showAppSheet(
+      context,
+      title: '容器详情',
+      subtitle: container.name,
+      children: [
+        FutureBuilder<DockerContainer>(
+          future: service.dockerContainerDetail(container.name),
+          builder: (ctx, snapshot) {
+            final c = ctx.colors;
+            if (snapshot.connectionState != ConnectionState.done) {
+              return const Padding(
+                padding: EdgeInsets.symmetric(vertical: 30),
+                child: Center(child: CircularProgressIndicator(strokeWidth: 2.4)),
+              );
+            }
+            final detail = snapshot.data ?? container;
+            final mounts = detail.mounts;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SoftCard(
+                  shadow: false,
+                  color: c.surfaceAlt,
+                  child: Column(
+                    children: [
+                      InfoRow(label: '状态', value: detail.status.isEmpty ? '未知' : detail.status),
+                      const SizedBox(height: 8),
+                      InfoRow(label: '镜像', value: detail.image.isEmpty ? '—' : detail.image),
+                      const SizedBox(height: 8),
+                      InfoRow(label: '端口映射', value: detail.ports.isEmpty ? '—' : detail.ports),
+                      const SizedBox(height: 8),
+                      InfoRow(label: '自动重启', value: detail.autoRestart ? '已开启' : '未开启'),
+                      if (detail.id.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        InfoRow(label: '容器 ID', value: detail.id.length > 12 ? detail.id.substring(0, 12) : detail.id),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('目录映射 · ${mounts.length}', style: ctx.texts.titleSmall),
+                ),
+                const SizedBox(height: 8),
+                if (mounts.isEmpty)
+                  SoftCard(
+                    shadow: false,
+                    color: c.surfaceAlt,
+                    child: Text('没有挂载目录', style: ctx.texts.bodySmall?.copyWith(color: c.textTertiary)),
+                  )
+                else
+                  for (final mount in mounts)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: SoftCard(
+                        shadow: false,
+                        color: c.surfaceAlt,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(Icons.folder_outlined, size: 16, color: c.primary),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: SelectableText(
+                                    mount.hostPath.isEmpty ? '（匿名卷）' : mount.hostPath,
+                                    style: ctx.texts.labelMedium?.copyWith(fontFamily: 'monospace'),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
+                            Row(
+                              children: [
+                                Icon(Icons.subdirectory_arrow_right_rounded, size: 16, color: c.textTertiary),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: SelectableText(
+                                    mount.containerPath,
+                                    style: ctx.texts.labelSmall?.copyWith(fontFamily: 'monospace', color: c.textSecondary),
+                                  ),
+                                ),
+                                Text(mount.readOnly ? '只读' : '读写', style: ctx.texts.labelSmall?.copyWith(color: c.textTertiary)),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                if (detail.command.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  SoftCard(
+                    shadow: false,
+                    color: c.surfaceAlt,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('启动命令', style: ctx.texts.titleSmall),
+                        const SizedBox(height: 6),
+                        SelectableText(detail.command, style: ctx.texts.bodySmall?.copyWith(fontFamily: 'monospace', height: 1.4)),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            );
+          },
+        ),
+      ],
+    );
   }
 
   Future<void> _showLogs(DockerContainer container) async {
@@ -325,6 +448,34 @@ class _DockerPageState extends State<DockerPage> {
     );
   }
 
+  Future<void> _setIcon(String key) async {
+    final state = context.read<AppState>();
+    final mode = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('设置容器图标'),
+        content: const Text('选择图标来源方式。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 'file'), child: const Text('从文件选择')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, 'url'), child: const Text('输入网址')),
+        ],
+      ),
+    );
+    if (mode == null) return;
+    if (!mounted) return;
+    String? value;
+    if (mode == 'url') {
+      value = await showInputDialog(context, title: '图标网址', hint: 'https://…/icon.png（留空还原）', initial: state.dockerIcons[key] ?? '');
+    } else {
+      final picked = await FilePicker.pickFiles(type: FileType.image);
+      if (picked.isNotEmpty) value = picked.first.path;
+    }
+    if (value == null) return;
+    await state.setDockerIcon(key, value.trim());
+    if (mounted) showToast(context, value.trim().isEmpty ? '已还原默认图标' : '图标已更新');
+  }
+
   void _showContainerActions(DockerContainer container) {
     showAppSheet(
       context,
@@ -345,9 +496,17 @@ class _DockerPageState extends State<DockerPage> {
           Navigator.pop(context);
           _action(container, 'restart');
         }),
+        SheetAction(icon: Icons.info_outline_rounded, label: '容器详情', subtitle: '镜像、端口、目录映射等', onTap: () {
+          Navigator.pop(context);
+          _showDetail(container);
+        }),
         SheetAction(icon: Icons.article_outlined, label: '查看日志', onTap: () {
           Navigator.pop(context);
           _showLogs(container);
+        }),
+        SheetAction(icon: Icons.image_outlined, label: '设置容器图标', subtitle: '从文件选择，或输入图标网址', onTap: () {
+          Navigator.pop(context);
+          _setIcon(container.name);
         }),
         SheetAction(
           icon: Icons.delete_outline_rounded,
@@ -448,7 +607,13 @@ class _DockerPageState extends State<DockerPage> {
                     color: (container.isRunning ? c.primary : c.textTertiary).withValues(alpha: 0.10),
                     borderRadius: BorderRadius.circular(14),
                   ),
-                  child: Icon(Icons.widgets_rounded, size: 21, color: container.isRunning ? c.primary : c.textTertiary),
+                  child: DockerIconWidget(
+                    name: container.name,
+                    image: container.image,
+                    host: context.read<AppState>().server?.host ?? '',
+                    ports: container.ports,
+                    active: container.isRunning,
+                  ),
                 ),
                 const SizedBox(width: 12),
                 Expanded(
@@ -516,8 +681,13 @@ class _DockerPageState extends State<DockerPage> {
               Container(
                 width: 38,
                 height: 38,
-                decoration: BoxDecoration(color: c.purple.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(12)),
-                child: Icon(Icons.layers_rounded, size: 19, color: c.purple),
+                decoration: BoxDecoration(color: c.primary.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(12)),
+                child: DockerIconWidget(
+                  name: image.displayName,
+                  image: image.displayName,
+                  host: context.read<AppState>().server?.host ?? '',
+                  active: true,
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -561,5 +731,77 @@ class _TabPill extends StatelessWidget {
         child: Text(label, style: context.texts.labelMedium?.copyWith(fontSize: 12, color: selected ? Colors.white : c.textSecondary)),
       ),
     );
+  }
+}
+
+/// 容器/镜像图标：用户自定义 > 常见服务推断 > 默认 Docker 图标。
+
+/// 容器/镜像图标：用户自定义 > 缓存 > favicon 嗅探 > CDN 推断 > 默认。
+class DockerIconWidget extends StatefulWidget {
+  final String name;
+  final String image;
+  final String host;
+  final String ports;
+  final bool active;
+  const DockerIconWidget({
+    super.key,
+    required this.name,
+    this.image = '',
+    this.host = '',
+    this.ports = '',
+    required this.active,
+  });
+
+  @override
+  State<DockerIconWidget> createState() => _DockerIconState();
+}
+
+class _DockerIconState extends State<DockerIconWidget> {
+  String? _url;
+
+  @override
+  void initState() {
+    super.initState();
+    _resolve();
+  }
+
+  @override
+  void didUpdateWidget(DockerIconWidget old) {
+    super.didUpdateWidget(old);
+    if (old.name != widget.name || old.image != widget.image || old.ports != widget.ports) {
+      _url = null;
+      _resolve();
+    }
+  }
+
+  Future<void> _resolve() async {
+    final state = context.read<AppState>();
+    final custom = state.dockerIcons[widget.name] ?? (widget.image.isEmpty ? null : state.dockerIcons[widget.image]);
+    if (custom != null && custom.isNotEmpty) {
+      if (mounted) setState(() => _url = custom);
+      return;
+    }
+    // 先看持久化缓存（同步可就绪），再走完整解析（favicon 嗅探 + 多 CDN）。
+    final cachedUrl = DockerIconStore.cached(widget.image.isNotEmpty ? widget.image : widget.name);
+    if (cachedUrl != null && cachedUrl != noneMarker && mounted) setState(() => _url = cachedUrl);
+    final url = await DockerIconStore.resolve(
+      name: widget.name,
+      image: widget.image,
+      host: widget.host,
+      ports: widget.ports,
+    );
+    if (url != null && mounted) setState(() => _url = url);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final fallback = Icon(Icons.widgets_rounded, size: 21, color: widget.active ? c.primary : c.textTertiary);
+    final url = _url;
+    if (url == null || url.isEmpty) return fallback;
+    final image = url.startsWith('/')
+        ? Image.file(File(url), width: 24, height: 24, fit: BoxFit.contain, errorBuilder: (_, __, ___) => fallback)
+        : Image.network(url, width: 24, height: 24, fit: BoxFit.contain, cacheWidth: 96, errorBuilder: (_, __, ___) => fallback);
+    return ClipRRect(borderRadius: BorderRadius.circular(6), child: image);
   }
 }
