@@ -41,3 +41,11 @@ app.*.symbols
 app.*.map.json
 
 /dist/
+
+# WorkBuddy 工作记录与调试截图（本地临时产物）。
+.workbuddy/
+
+# 签名密钥：不应提交到版本库（当前构建使用 debug 签名，此文件为历史遗留）。
+*.keystore
+*.jks
+keystore/
