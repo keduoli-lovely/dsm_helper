@@ -2,6 +2,13 @@ import 'package:flutter/material.dart';
 
 import '../theme/app_theme.dart';
 
+/// 统一的错误提示（图标 + 红色），供 `catch` 分支使用。
+/// 内部已做 mounted 判断：Widget 已卸载时安全跳过。
+void showErrorToast(BuildContext context, String message) {
+  if (!context.mounted) return;
+  showToast(context, message, icon: Icons.error_outline_rounded);
+}
+
 /// 轻提示，替代系统 Toast。
 void showToast(BuildContext context, String message, {IconData icon = Icons.check_circle_rounded, Color? color}) {
   final messenger = ScaffoldMessenger.maybeOf(context);

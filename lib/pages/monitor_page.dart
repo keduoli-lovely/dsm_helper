@@ -21,7 +21,7 @@ class MonitorPage extends StatefulWidget {
   State<MonitorPage> createState() => _MonitorPageState();
 }
 
-class _MonitorPageState extends State<MonitorPage> {
+class _MonitorPageState extends State<MonitorPage> with WidgetsBindingObserver {
   final List<double> _cpuHistory = [];
   final List<double> _memHistory = [];
   final List<double> _rxHistory = [];
@@ -33,15 +33,38 @@ class _MonitorPageState extends State<MonitorPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _sample();
-      _timer = Timer.periodic(const Duration(seconds: 2), (_) => _sample());
+      _startSampling();
     });
+  }
+
+  void _startSampling() {
+    _timer?.cancel();
+    _timer = Timer.periodic(const Duration(seconds: 2), (_) => _sample());
+  }
+
+  void _stopSampling() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _startSampling();
+      _sample();
+    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden || state == AppLifecycleState.detached) {
+      // 退到后台时停止 2 秒一次的高频采样。
+      _stopSampling();
+    }
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _stopSampling();
     super.dispose();
   }
 
