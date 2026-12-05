@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../downloads/download_tools.dart';
@@ -24,7 +23,7 @@ class DownloadsPage extends StatefulWidget {
   State<DownloadsPage> createState() => _DownloadsPageState();
 }
 
-class _DownloadsPageState extends State<DownloadsPage> {
+class _DownloadsPageState extends State<DownloadsPage> with WidgetsBindingObserver {
   List<DownloadTask> _tasks = [];
   bool _loading = true;
   String? _error;
@@ -38,10 +37,31 @@ class _DownloadsPageState extends State<DownloadsPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+    _startPolling();
+  }
+
+  void _startPolling() {
+    _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 3), (_) {
       if (mounted && widget.active) _load(silent: true);
     });
+  }
+
+  void _stopPolling() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _startPolling();
+    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden || state == AppLifecycleState.detached) {
+      // 退到后台时停止轮询，避免无意义的网络请求。
+      _stopPolling();
+    }
   }
 
   @override
@@ -52,7 +72,8 @@ class _DownloadsPageState extends State<DownloadsPage> {
 
   @override
   void dispose() {
-    _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _stopPolling();
     _adapter?.dispose();
     super.dispose();
   }
@@ -180,7 +201,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
               if (mounted) showToast(context, '已添加到下载队列');
               await _load(silent: true);
             } on DsmException catch (e) {
-              if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+              if (mounted) showErrorToast(context, e.message);
             }
           },
           child: const Text('添加到下载'),
@@ -197,7 +218,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
       showToast(context, switch (action) { 'pause' => '已暂停', 'resume' => '继续下载', 'delete' => '任务已删除', _ => '操作完成' });
       await _load(silent: true);
     } on DsmException catch (e) {
-      if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+      if (mounted) showErrorToast(context, e.message);
     }
   }
 
@@ -249,7 +270,9 @@ class _DownloadsPageState extends State<DownloadsPage> {
               color: state.activeTool?.id == tool.id ? context.colors.primary.withValues(alpha: 0.07) : null,
               onTap: () async {
                 await state.setActiveTool(tool.id);
-                if (context.mounted) Navigator.pop(context);
+                // 之前用 context.mounted 被判为"无关的 mounted 检查"，改用 State.mounted 提前返回。
+                if (!mounted) return;
+                Navigator.pop(context);
                 await _load();
               },
               child: Row(
@@ -297,9 +320,18 @@ class _DownloadsPageState extends State<DownloadsPage> {
             ),
           ),
         SheetAction(
+          icon: Icons.radar_rounded,
+          label: '扫描下载工具',
+          subtitle: '自动发现局域网内的 qBittorrent / Aria2 / Transmission',
+          onTap: () {
+            Navigator.pop(context);
+            _discoverTools();
+          },
+        ),
+        SheetAction(
           icon: Icons.add_rounded,
           label: '添加下载工具',
-          subtitle: 'qBittorrent / Aria2',
+          subtitle: 'qBittorrent / Aria2 / Transmission',
           onTap: () {
             Navigator.pop(context);
             _addToolFlow();
@@ -827,10 +859,12 @@ class _ToolEditorState extends State<_ToolEditor> {
       type: type,
       name: _name.text.trim(),
       host: _host.text.trim(),
-      port: _port.text.trim().isEmpty ? (type == DownloadToolType.aria2 ? '6800' : '8080') : _port.text.trim(),
+      port: _port.text.trim().isEmpty
+          ? (switch (type) { DownloadToolType.aria2 => '6800', DownloadToolType.transmission => '9091', _ => '8080' })
+          : _port.text.trim(),
       https: _https,
-      username: type == DownloadToolType.qbittorrent && !_useApiKey ? _username.text.trim() : '',
-      password: type == DownloadToolType.qbittorrent && !_useApiKey ? _password.text : '',
+      username: (type == DownloadToolType.qbittorrent && !_useApiKey) || type == DownloadToolType.transmission ? _username.text.trim() : '',
+      password: (type == DownloadToolType.qbittorrent && !_useApiKey) || type == DownloadToolType.transmission ? _password.text : '',
       apiKey: type == DownloadToolType.qbittorrent && _useApiKey ? _apiKey.text.trim() : '',
       secret: _secret.text.trim(),
     );
@@ -886,13 +920,17 @@ class _ToolEditorState extends State<_ToolEditor> {
             const SizedBox(height: 16),
             Row(
               children: [
-                for (final type in const [DownloadToolType.qbittorrent, DownloadToolType.aria2]) ...[
+                for (final type in const [DownloadToolType.qbittorrent, DownloadToolType.transmission, DownloadToolType.aria2]) ...[
                   Expanded(
                     child: GestureDetector(
                       onTap: () {
                         setState(() {
                           _type = type;
-                          _port.text = type == DownloadToolType.aria2 ? '6800' : '8080';
+                          _port.text = switch (type) {
+                            DownloadToolType.aria2 => '6800',
+                            DownloadToolType.transmission => '9091',
+                            _ => '8080',
+                          };
                           _https = false;
                         });
                       },
@@ -908,6 +946,7 @@ class _ToolEditorState extends State<_ToolEditor> {
                         child: Text(
                           switch (type) {
                             DownloadToolType.qbittorrent => 'qBittorrent',
+                            DownloadToolType.transmission => 'Transmission',
                             DownloadToolType.aria2 => 'Aria2',
                             _ => 'qBittorrent',
                           },
@@ -978,6 +1017,18 @@ class _ToolEditorState extends State<_ToolEditor> {
                 _useApiKey ? '使用 Bearer API Key，不需要账号密码。' : '使用账号密码登录，登录后使用 Cookie 会话。',
                 style: context.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5),
               ),
+            ],
+            if (_type == DownloadToolType.transmission) ...[
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(child: TextField(controller: _username, decoration: const InputDecoration(hintText: '用户名（可选）'))),
+                  const SizedBox(width: 8),
+                  Expanded(child: TextField(controller: _password, obscureText: true, decoration: const InputDecoration(hintText: '密码（可选）'))),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text('Transmission 默认 RPC 端口 9091；未设置密码时留空即可。', style: context.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5)),
             ],
             if (_type == DownloadToolType.aria2) ...[
               const SizedBox(height: 10),

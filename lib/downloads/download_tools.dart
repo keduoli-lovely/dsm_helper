@@ -418,7 +418,7 @@ class TransmissionAdapter implements DownloadAdapter {
   void dispose() => _http.close();
 }
 
-/// 局域网下载工具发现：qBittorrent、Aria2。
+/// 局域网下载工具发现：qBittorrent、Aria2、Transmission。
 class DownloadDiscovery {
   static Future<List<DownloadTool>> scan({DsmService? service, String host = '', bool trustSelfSigned = true}) async {
     final found = <DownloadTool>[];
@@ -426,6 +426,7 @@ class DownloadDiscovery {
       _probeQb(host, 8080, trustSelfSigned),
       _probeQb(host, 8081, trustSelfSigned),
       _probeAria2(host, 6800, trustSelfSigned),
+      _probeTransmission(host, 9091, trustSelfSigned),
     ];
     for (final result in await Future.wait(candidates)) {
       if (result != null) found.add(result);
