@@ -1,4 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../state/app_state.dart';
 import 'package:flutter/services.dart';
 
 /// 设计语言参考「飞牛 fnOS」App：柔和蓝紫渐变背景、白色大圆角卡片、
@@ -315,4 +318,21 @@ extension AppContext on BuildContext {
   AppColors get colors => AppColors.of(this);
   TextTheme get texts => Theme.of(this).textTheme;
   bool get isDark => Theme.of(this).brightness == Brightness.dark;
+}
+
+/// 「统一图标颜色」开启时返回主题色，否则返回 fallback。
+/// 供各页面图标/进度条/卡片强调色使用，保证开关一开全局一致。
+Color unifiedAccent(BuildContext context, Color fallback) {
+  // 用 listen:false：该辅助函数也会在点击回调（非 build 阶段）里调用，
+  // watch 在那种场景会抛 “Tried to listen to a value ... outside of the widget tree”。
+  final appState = Provider.of<AppState>(context, listen: false);
+  return appState.unifyAccent ? context.colors.primary : fallback;
+}
+
+/// 同上，但取整组渐变色：开启统一时返回主题色渐变。
+List<Color> unifiedAccentColors(BuildContext context, List<Color> fallback) {
+  final appState = Provider.of<AppState>(context, listen: false);
+  if (!appState.unifyAccent) return fallback;
+  final accent = context.colors.primary;
+  return [accent, accent.withValues(alpha: 0.78)];
 }

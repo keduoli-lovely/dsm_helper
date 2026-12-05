@@ -25,6 +25,7 @@ class DsmService {
     required String password,
     String otpCode = '',
     bool rememberDevice = false,
+    String deviceId = '',
     String? sid,
     String? cookie,
   }) async {
@@ -34,6 +35,7 @@ class DsmService {
       password: password,
       otpCode: otpCode,
       rememberDevice: rememberDevice,
+      deviceId: deviceId,
     );
     await client.loadApiInfo();
     return DsmService._(server: server, demo: false, client: client);
@@ -160,6 +162,61 @@ class DsmService {
       method: 'rename',
       version: 2,
       params: {'path': path, 'name': newName},
+    );
+  }
+
+  /// 列出压缩包内部文件（SYNO.FileStation.Extract/list）。
+  Future<List<FileEntry>> archiveList(String path, {String password = ''}) async {
+    if (demo) return const [];
+    final data = await client.callMap(
+      api: 'SYNO.FileStation.Extract',
+      method: 'list',
+      version: 2,
+      params: {'path': path, 'offset': 0, 'limit': 1000, if (password.isNotEmpty) 'password': password},
+    );
+    final files = (data['files'] as List?) ?? const [];
+    return files.whereType<Map>().map((raw) {
+      final m = raw.cast<String, dynamic>();
+      return FileEntry(
+        name: '${m['name'] ?? ''}',
+        path: '${m['path'] ?? ''}',
+        isDir: m['isdir'] == true,
+        size: (m['size'] as num?)?.toInt() ?? 0,
+      );
+    }).toList();
+  }
+
+  /// 解压到指定目录。overwrite=true 时覆盖同名文件。
+  Future<void> extract(String archivePath, String destPath, {bool overwrite = true, String password = ''}) async {
+    if (demo) return;
+    await client.callMap(
+      api: 'SYNO.FileStation.Extract',
+      method: 'start',
+      version: 2,
+      params: {
+        'path': archivePath,
+        'dest_path': destPath,
+        'overwrite': overwrite,
+        if (password.isNotEmpty) 'password': password,
+      },
+    );
+  }
+
+  /// 将多个路径压缩为一个文件。format: zip / tar / gzip / 7z（取决于 DSM 支持）。
+  Future<void> compress(List<String> paths, String destPath, String filename, {String format = 'zip', int level = 6, String password = ''}) async {
+    if (demo) return;
+    await client.callMap(
+      api: 'SYNO.FileStation.Compress',
+      method: 'start',
+      version: 3,
+      params: {
+        'paths': paths,
+        'dest_path': destPath,
+        'filename': filename,
+        'format': format,
+        'level': level,
+        if (password.isNotEmpty) 'password': password,
+      },
     );
   }
 
@@ -397,11 +454,12 @@ class DsmService {
     return result;
   }
 
-  Future<List<CatalogPackage>> catalogPackages() async {
+  Future<List<CatalogPackage>> catalogPackages({bool includeCommunity = true}) async {
     if (demo) return DemoStore.instance.catalogPackages();
     final merged = <String, CatalogPackage>{};
     DsmException? lastError;
-    for (final others in const [false, true]) {
+    final sources = includeCommunity ? const [false, true] : const [false];
+    for (final others in sources) {
       try {
         final data = await _catalogRequest(others);
         final raw = data['packages'] ?? data['data'];
@@ -639,6 +697,34 @@ class DsmService {
       params: {'id': id},
     );
   }
+
+  /// 保存任务配置（重命名 / 修改 cron）。 DSM 不同版本字段略有差异，
+  /// 这里把原始配置与要改的字段合并后提交，尽量兼容。
+  Future<void> saveTask(ScheduledTask task, {String? name, String? cron, String? cronType}) async {
+    if (demo) return;
+    final config = Map<String, dynamic>.from(task.raw);
+    if (name != null) config['name'] = name;
+    if (cron != null || cronType != null) {
+      final schedule = (config['schedule'] as Map?)?.cast<String, dynamic>() ?? <String, dynamic>{};
+      if (cronType != null) schedule['type'] = cronType;
+      if (cron != null) {
+        final cronMap = (schedule['cron'] as Map?)?.cast<String, dynamic>() ?? <String, dynamic>{};
+        // cron 支持 "分 时 日 月 周" 5 段。
+        final parts = cron.trim().split(RegExp(r'\s+'));
+        if (parts.length == 5) {
+          cronMap.addAll({'minute': parts[0], 'hour': parts[1], 'day_of_month': parts[2], 'month': parts[3], 'day_of_week': parts[4]});
+        }
+        schedule['cron'] = cronMap;
+      }
+      config['schedule'] = schedule;
+    }
+    await client.callPostMap(
+      api: 'SYNO.Core.TaskScheduler',
+      method: 'save',
+      version: 1,
+      params: {'id': task.id, ...config},
+    );
+  }
   // ---------- 系统控制 ----------
 
   Future<void> power(String action) async {
@@ -719,6 +805,33 @@ class DsmService {
     );
   }
 
+  /// 编辑共享链接的有效期、密码与访问次数。
+  Future<void> editSharingLink(
+    String id, {
+    bool clearPassword = false,
+    String? password,
+    DateTime? expireDate,
+    int? expireTimes,
+  }) async {
+    if (demo) return;
+    final params = <String, dynamic>{'id': [id]};
+    if (clearPassword) {
+      params['password'] = '';
+    } else if (password != null && password.isNotEmpty) {
+      params['password'] = password;
+    }
+    if (expireDate != null) {
+      params['date_expired'] = '"${expireDate.year}-${expireDate.month.toString().padLeft(2, '0')}-${expireDate.day.toString().padLeft(2, '0')}"';
+    }
+    if (expireTimes != null) params['expire_times'] = expireTimes;
+    await client.callMap(
+      api: 'SYNO.FileStation.Sharing',
+      method: 'edit',
+      version: 3,
+      params: params,
+    );
+  }
+
   /// Synology Photos 时间线。
   Future<List<PhotoItem>> synologyPhotoItems({int offset = 0, int limit = 100}) async {
     if (demo) return const [];
@@ -751,6 +864,54 @@ class DsmService {
         originalUrl: _fotoThumbUrl(id, cacheKey, 'xl'),
       );
     }).toList();
+  }
+
+  /// 按文件名在 Photos 目录中定位真实文件路径。
+  ///
+  /// Synology Photos 的单张图片没有公开分享接口，这里把它还原成文件路径，
+  /// 再复用 FileStation 的共享链接能力（个人空间 /home/Photos、共享空间 /photo）。
+  final Map<String, String> _photoPathCache = {};
+
+  Future<String?> resolvePhotoPath(String fileName) async {
+    if (fileName.isEmpty) return null;
+    final cached = _photoPathCache[fileName];
+    if (cached != null) return cached;
+    if (demo) return null;
+    // 常见照片库位置：个人空间、共享空间、用户自建的 Photos 共享文件夹。
+    for (final root in const ['/home/Photos', '/photo', '/Photos']) {
+      final hit = await _walkFind(root, fileName);
+      if (hit != null) {
+        _photoPathCache[fileName] = hit;
+        return hit;
+      }
+    }
+    return null;
+  }
+
+  /// 顺序遍历目录树查找同名文件（search API 对 home 目录不可用时的兜底）。
+  Future<String?> _walkFind(String root, String fileName) async {
+    final queue = <String>[root];
+    var scanned = 0;
+    const maxEntries = 6000;
+    final lower = fileName.toLowerCase();
+    while (queue.isNotEmpty && scanned < maxEntries) {
+      final dir = queue.removeAt(0);
+      List<FileEntry> entries;
+      try {
+        entries = await files(dir);
+      } catch (_) {
+        continue;
+      }
+      scanned += entries.length;
+      for (final entry in entries) {
+        if (entry.isDir) {
+          queue.add(entry.path);
+          continue;
+        }
+        if (entry.name.toLowerCase() == lower) return entry.path;
+      }
+    }
+    return null;
   }
 
   PhotoItem refreshPhotoItem(PhotoItem item) {
@@ -828,14 +989,18 @@ class DsmService {
     final controller = StreamController<PhotoItem>();
     final queue = <String>[path];
     final visited = <String>{};
+    // 预编译图片扩展名匹配，避免每个文件都重新构造正则。
+    final imageExt = RegExp(r'\.(jpe?g|png|gif|webp|bmp|heic|heif)$', caseSensitive: false);
     var active = 0;
     var closed = false;
 
     Future<void> scanDir(String dir) async {
       if (!visited.add(dir)) return;
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      // 目录之间留出间隔，降低扫描速度以减少 CPU 占用。
+      await Future<void>.delayed(const Duration(milliseconds: 90));
       final queueStart = queue.length;
       var offset = 0;
+      var processed = 0;
       while (true) {
         Map<String, dynamic> data;
         try {
@@ -857,6 +1022,7 @@ class DsmService {
         }
         final files = (data['files'] as List?) ?? const [];
         for (final raw in files.whereType<Map>()) {
+          if (closed) return;
           final map = raw.cast<String, dynamic>();
           final filePath = '${map['path'] ?? ''}';
           if (map['isdir'] == true) {
@@ -864,7 +1030,7 @@ class DsmService {
             continue;
           }
           final name = '${map['name'] ?? ''}';
-          if (!RegExp(r'\.(jpe?g|png|gif|webp|bmp|heic|heif)$', caseSensitive: false).hasMatch(name)) continue;
+          if (!imageExt.hasMatch(name)) continue;
           if (_isSystemPhotoPath(filePath) || !visited.add(filePath)) continue;
           final additional = (map['additional'] as Map?)?.cast<String, dynamic>() ?? const {};
           final time = (additional['time'] as Map?)?.cast<String, dynamic>() ?? const {};
@@ -881,6 +1047,8 @@ class DsmService {
               thumbUrl: thumbnailUri(filePath, size: 'small')?.toString() ?? '',
               originalUrl: downloadUri(filePath, open: true).toString(),
             ));
+            // 每处理 40 张让出事件循环，避免大目录连续解析长时间占用 CPU。
+            if (++processed % 40 == 0) await Future<void>.delayed(const Duration(milliseconds: 1));
           }
         }
         final total = (data['total'] as num?)?.toInt() ?? files.length;
@@ -903,7 +1071,8 @@ class DsmService {
 
     void pump() {
       if (closed) return;
-      while (active < 3 && queue.isNotEmpty) {
+      // 并发 3 降到 2，降低扫描峰值 CPU 占用。
+      while (active < 2 && queue.isNotEmpty) {
         final dir = queue.removeAt(0);
         active++;
         scanDir(dir).whenComplete(() {
@@ -1079,7 +1248,7 @@ class DsmService {
         if (value is Map) {
           if (value['containers'] is List) {
             for (final item in value['containers'] as List) {
-              addContainer(item, '${key}');
+              addContainer(item, '$key');
             }
           } else {
             addContainer(value, '$key');
@@ -1151,6 +1320,101 @@ class DsmService {
       );
     }).toList()
       ..sort((a, b) => a.repository.toLowerCase().compareTo(b.repository.toLowerCase()));
+  }
+
+  /// 容器详情：DSM 的容器 get 接口返回的是 docker inspect 结构
+  /// （`{details: {...}, profile: {...}}`），这里挑出界面需要的字段。
+  Future<DockerContainer> dockerContainerDetail(String name) async {
+    if (demo) {
+      return DockerContainer(
+        name: name,
+        status: 'running',
+        image: 'demo/$name:latest',
+        id: 'demo',
+        ports: '8080:80',
+        mounts: [DockerMount(hostPath: '/volume1/docker/$name', containerPath: '/config')],
+      );
+    }
+    final data = await client.callMap(
+      api: 'SYNO.Docker.Container',
+      method: 'get',
+      version: 1,
+      params: {'name': '"$name"'},
+    );
+    final details = data['details'];
+    final root = details is Map ? details.cast<String, dynamic>() : data;
+    final state = _asMap(root['State']);
+    final config = _asMap(root['Config']);
+    final hostConfig = _asMap(root['HostConfig']);
+    final network = _asMap(root['NetworkSettings']);
+
+    return DockerContainer(
+      name: _asStringOr(root['Name'], name).replaceFirst('/', ''),
+      status: _asStringOr(state['Status'], ''),
+      image: _asStringOr(config['Image'], ''),
+      id: _asStringOr(root['Id'], ''),
+      ports: _portsFromInspect(network),
+      mounts: _mountsFromInspect(root),
+      command: _asStringOr((config['Cmd'] as List?)?.where((e) => e != null).join(' '), ''),
+      autoRestart: _asStringOr(_asMap(hostConfig['RestartPolicy'])['Name'], 'no') != 'no',
+    );
+  }
+
+  Map<String, dynamic> _asMap(dynamic value) =>
+      value is Map ? value.cast<String, dynamic>() : const <String, dynamic>{};
+
+  String _asStringOr(dynamic value, String fallback) {
+    final text = value?.toString() ?? '';
+    return text.isEmpty ? fallback : text;
+  }
+
+  /// NetworkSettings.Ports: {"80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "8080"}]}
+  String _portsFromInspect(Map<String, dynamic> network) {
+    final ports = _asMap(network['Ports']);
+    final parts = <String>{};
+    ports.forEach((key, value) {
+      final containerPort = key.split('/').first;
+      if (value is List && value.isNotEmpty) {
+        for (final item in value) {
+          final hostPort = _asStringOr(_asMap(item)['HostPort'], '');
+          // IPv4 / IPv6 会各返回一条，同一映射去重。
+          if (hostPort.isNotEmpty) parts.add('$hostPort:$containerPort');
+        }
+      }
+    });
+    return parts.take(6).join(', ');
+  }
+
+  /// Mounts: [{Type: bind, Source: /volume1/..., Destination: /config, RW: true}]
+  List<DockerMount> _mountsFromInspect(Map<String, dynamic> root) {
+    final raw = root['Mounts'];
+    if (raw is! List) return _dockerMounts(root);
+    final result = <DockerMount>[];
+    for (final item in raw) {
+      final m = _asMap(item);
+      final source = _asStringOr(m['Source'], '');
+      final destination = _asStringOr(m['Destination'], '');
+      if (source.isEmpty && destination.isEmpty) continue;
+      result.add(DockerMount(hostPath: source, containerPath: destination, readOnly: m['RW'] == false));
+    }
+    return result;
+  }
+
+  /// 解析 volume_bindings / mounts，兼容字段名差异。
+  List<DockerMount> _dockerMounts(Map<String, dynamic> map) {
+    final raw = map['volume_bindings'] ?? map['volumes'] ?? map['mounts'];
+    if (raw is! List) return const [];
+    final result = <DockerMount>[];
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final m = item.cast<String, dynamic>();
+      final host = (m['host_volume_file'] ?? m['host_path'] ?? m['source'] ?? m['host'] ?? '').toString();
+      final target = (m['mount_point'] ?? m['container_path'] ?? m['destination'] ?? m['target'] ?? '').toString();
+      if (host.isEmpty && target.isEmpty) continue;
+      final type = (m['type'] ?? '').toString().toLowerCase();
+      result.add(DockerMount(hostPath: host, containerPath: target, readOnly: type == 'ro' || m['read_only'] == true));
+    }
+    return result;
   }
 
   Future<void> dockerAction(String name, String action) async {

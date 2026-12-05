@@ -15,8 +15,9 @@ class DsmException implements Exception {
   final String? api;
   const DsmException(this.code, this.message, {this.api});
 
-  bool get needOtp => code == 403;
-  bool get isAuthError => code == 400 || code == 401 || code == 402 || code == 407 || code == 408;
+  bool get needOtp => code == 403 || code == 404 || code == 406;
+  bool get isOtpRejected => code == 404;
+  bool get isAuthError => code == 400 || code == 401 || code == 402 || code == 407 || code == 408 || code == 409 || code == 410;
 
   @override
   String toString() => message;
@@ -30,10 +31,13 @@ class DsmClient {
   String sid;
   String cookie;
   String synoToken;
+  /// DSM 返回的 device id（did）；带上它可以在下次登录时跳过两步验证。
+  String deviceId;
   void Function()? onAuthExpired;
   Map<String, int> _maxVersions = const {};
 
-  DsmClient({required this.server, this.sid = '', this.cookie = '', this.synoToken = ''}) : _http = _buildClient(server);
+  DsmClient({required this.server, this.sid = '', this.cookie = '', this.synoToken = '', this.deviceId = ''})
+      : _http = _buildClient(server);
 
   static http.Client _buildClient(DsmServer server) {
     if (!server.https || !server.trustSelfSigned) {
@@ -86,27 +90,45 @@ class DsmClient {
 
   bool get connected => sid.isNotEmpty;
 
+  /// 登录 DSM。
+  ///
+  /// - [otpCode]：两步验证的 6 位动态码；403/404/406 时需要填写。
+  /// - [rememberDevice]：勾选后向 DSM 申请 device token，本次成功返回的 did
+  ///   可在后续登录时跳过动态码。
+  /// - [deviceId]：之前保存的 did，配合 [deviceName] 用于免验证登录。
   Future<void> login({
     required String account,
     required String password,
     String otpCode = '',
     bool rememberDevice = false,
+    String deviceId = '',
+    String deviceName = '群晖助手',
   }) async {
-    final data = await _raw('auth.cgi', {
+    final params = <String, String>{
       'account': account,
       'passwd': password,
-      'otp_code': otpCode,
       'version': '6',
       'api': 'SYNO.API.Auth',
       'method': 'login',
       'session': 'webui',
       'format': 'sid',
-      'enable_device_token': rememberDevice ? 'yes' : 'no',
       'enable_syno_token': 'yes',
-    });
+      'enable_device_token': rememberDevice ? 'yes' : 'no',
+    };
+    // 重新输入动态码时，重建信任关系，避免旧的 did 干扰。
+    if (otpCode.isNotEmpty) params['otp_code'] = otpCode;
+    if (deviceId.isNotEmpty && otpCode.isEmpty) {
+      params['device_id'] = deviceId;
+      params['device_name'] = deviceName;
+    } else if (rememberDevice) {
+      params['device_name'] = deviceName;
+    }
+    final data = await _raw('auth.cgi', params);
     final result = (data['data'] as Map?)?.cast<String, dynamic>() ?? const {};
     sid = (result['sid'] ?? '').toString();
     synoToken = (result['synotoken'] ?? result['syno_token'] ?? '').toString();
+    final did = (result['did'] ?? '').toString();
+    if (did.isNotEmpty) this.deviceId = did;
     if (sid.isEmpty) {
       throw const DsmException(500, '登录失败：未获取到会话，请检查地址与端口');
     }
@@ -489,13 +511,17 @@ class DsmClient {
       case 403:
         return '需要两步验证动态码';
       case 404:
-        return '动态验证码错误';
+        return '两步验证动态码错误，请重新输入';
+      case 406:
+        return '该账号强制启用两步验证，请输入动态码';
       case 407:
         return 'IP 已被封禁，请稍后再试';
       case 408:
         return '账号密码已过期，需在 DSM 中修改';
       case 409:
         return '密码错误次数过多，请稍后再试';
+      case 410:
+        return '密码已过期，需在 DSM 中修改';
       case 500:
         return '未知错误（500）';
       default:

@@ -22,6 +22,12 @@ class AppState extends ChangeNotifier {
   static const _kDownloadTools = 'download_tools_v2';
   static const _kActiveTool = 'active_download_tool_v2';
   static const _kPhotoSource = 'photo_source_v2';
+  static const _kVideoSource = 'video_source_v1';
+  static const _kHiddenQuick = 'hidden_quick_entries_v1';
+  static const _kCatalogCommunity = 'catalog_community_v1';
+  static const _kDockerIcons = 'docker_icons_v1';
+  static const _kUnifyAccent = 'unify_accent_v1';
+  static const _kPackageSources = 'package_sources_v1';
   static const _kAvatar = 'avatar_path_v2';
   static const _kCatalogCache = 'catalog_cache_v1';
   static const _kAccent = 'accent_color_v2';
@@ -37,6 +43,8 @@ class AppState extends ChangeNotifier {
   Utilization? utilization;
   String? utilizationError;
   String? bootError;
+  /// 登录需要两步验证动态码（403/404/406）。
+  bool needOtp = false;
   bool demo = false;
 
   /// 首页可编辑的卡片顺序。
@@ -49,12 +57,20 @@ class AppState extends ChangeNotifier {
   List<DownloadTool> downloadTools = [];
   String? activeToolId;
   PhotoSource photoSource = const PhotoSource();
+  VideoSource videoSource = const VideoSource();
+  final Set<String> hiddenQuickEntries = {};
+  bool catalogIncludeCommunity = true;
+  final Map<String, String> dockerIcons = {};
+  List<PackageSource> packageSources = [];
 
   int? latencyMs;
   bool? online;
   String? customAvatarPath;
   List<CatalogPackage> catalogCache = [];
   Color accentColor = const Color(0xFF6F86A8);
+  bool unifyAccent = false;
+  /// 首页处于编辑模式时隐藏底部导航，避免与悬浮按钮重叠。
+  bool homeEditing = false;
   String dockerMirror = '';
 
   static Future<AppState> load() async {
@@ -109,6 +125,7 @@ class AppState extends ChangeNotifier {
     dockerMirror = _prefs.getString(_kDockerMirror) ?? '';
     final accentValue = _prefs.getInt(_kAccent);
     if (accentValue != null) accentColor = Color(accentValue);
+    unifyAccent = _prefs.getBool(_kUnifyAccent) ?? false;
     final rawCatalog = _prefs.getString(_kCatalogCache);
     if (rawCatalog != null && rawCatalog.isNotEmpty) {
       try {
@@ -130,6 +147,28 @@ class AppState extends ChangeNotifier {
         _trustPhotoHost();
       } catch (_) {}
     }
+    final rawVideo = _prefs.getString(_kVideoSource);
+    if (rawVideo != null && rawVideo.isNotEmpty) {
+      try {
+        videoSource = VideoSource.fromJson((jsonDecode(rawVideo) as Map).cast<String, dynamic>());
+      } catch (_) {}
+    }
+    hiddenQuickEntries.addAll(_prefs.getStringList(_kHiddenQuick) ?? const []);
+    catalogIncludeCommunity = _prefs.getBool(_kCatalogCommunity) ?? true;
+    final rawIcons = _prefs.getString(_kDockerIcons);
+    if (rawIcons != null && rawIcons.isNotEmpty) {
+      try {
+        final map = jsonDecode(rawIcons) as Map;
+        dockerIcons.addAll(map.map((k, v) => MapEntry('$k', '$v')));
+      } catch (_) {}
+    }
+    final rawSources = _prefs.getString(_kPackageSources);
+    if (rawSources != null && rawSources.isNotEmpty) {
+      try {
+        final list = jsonDecode(rawSources) as List;
+        packageSources = list.whereType<Map>().map((e) => PackageSource.fromJson(e.cast<String, dynamic>())).toList();
+      } catch (_) {}
+    }
   }
 
   Future<void> boot() async {
@@ -138,16 +177,23 @@ class AppState extends ChangeNotifier {
       return;
     }
     phase = BootPhase.booting;
+    bootError = null;
+    needOtp = false;
     notifyListeners();
     final candidate = server;
     if (candidate != null && candidate.autoLogin && (candidate.password?.isNotEmpty ?? false)) {
       try {
-        await _connect(candidate, candidate.password!);
+        final s = await _connect(candidate, candidate.password!);
+        if (candidate.trustDevice) await _saveDeviceId(s.client.deviceId);
         phase = BootPhase.ready;
         notifyListeners();
         return;
       } on DsmException catch (e) {
         bootError = e.message;
+        if (e.needOtp) {
+          needOtp = true;
+          bootError = '${e.message}，请在下方输入动态码';
+        }
       } catch (e) {
         bootError = '$e';
       }
@@ -156,13 +202,31 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _connect(DsmServer target, String password, {String otp = '', bool rememberDevice = false}) async {
-    final s = await DsmService.connect(target, password: password, otpCode: otp, rememberDevice: rememberDevice);
+  Future<DsmService> _connect(DsmServer target, String password, {String otp = '', bool rememberDevice = false}) async {
+    final s = await DsmService.connect(
+      target,
+      password: password,
+      otpCode: otp,
+      rememberDevice: rememberDevice,
+      deviceId: target.deviceId ?? '',
+    );
     s.client.onAuthExpired = _handleAuthExpired;
     TrustedHttpOverrides.trustedHost = target.trustSelfSigned ? target.host : null;
     service = s;
     server = target;
     await _refreshCore(notify: false);
+    return s;
+  }
+
+  /// 将登录返回的 did 持久化，供下次自动登录跳过两步验证。
+  Future<void> _saveDeviceId(String deviceId) async {
+    if (deviceId.isEmpty || server == null) return;
+    final key = '${server!.host}:${server!.port}:${server!.account}';
+    final index = servers.indexWhere((s) => '${s.host}:${s.port}:${s.account}' == key);
+    if (index < 0 || servers[index].deviceId == deviceId) return;
+    servers[index] = servers[index].copyWith(deviceId: deviceId, trustDevice: true);
+    server = servers[index];
+    await _prefs.setString(_kServers, jsonEncode(servers.map((e) => e.toJson()).toList()));
   }
 
   void _handleAuthExpired() {
@@ -204,10 +268,18 @@ class AppState extends ChangeNotifier {
     bool rememberDevice = false,
     bool savePassword = true,
   }) async {
-    final normalized = target.copyWith(password: savePassword ? password : null);
-    await _connect(normalized, password, otp: otp, rememberDevice: rememberDevice);
+    final s = await _connect(target, password, otp: otp, rememberDevice: rememberDevice);
+    final did = s.client.deviceId;
+    final normalized = target.copyWith(
+      password: savePassword ? password : null,
+      clearPassword: !savePassword,
+      trustDevice: rememberDevice,
+      deviceId: rememberDevice && did.isNotEmpty ? did : null,
+      clearDeviceId: !rememberDevice || did.isEmpty,
+    );
     demo = false;
     bootError = null;
+    needOtp = false;
     server = normalized;
     final key = '${normalized.host}:${normalized.port}:${normalized.account}';
     final index = servers.indexWhere((s) => '${s.host}:${s.port}:${s.account}' == key);
@@ -228,6 +300,8 @@ class AppState extends ChangeNotifier {
 
   Future<void> enterDemo() async {
     demo = true;
+    needOtp = false;
+    bootError = null;
     TrustedHttpOverrides.trustedHost = null;
     server = const DsmServer(host: '192.168.1.10', port: '5000', account: 'keduoli', note: '演示 · 我的黑群晖');
     service = DsmService.demoMode();
@@ -257,7 +331,13 @@ class AppState extends ChangeNotifier {
       final key = '${server!.host}:${server!.port}:${server!.account}';
       final index = servers.indexWhere((s) => '${s.host}:${s.port}:${s.account}' == key);
       if (index >= 0) {
-        servers[index] = servers[index].copyWith(password: null, autoLogin: false);
+        servers[index] = servers[index].copyWith(
+          password: null,
+          autoLogin: false,
+          clearPassword: true,
+          trustDevice: false,
+          clearDeviceId: true,
+        );
         await _prefs.setString(_kServers, jsonEncode(servers.map((e) => e.toJson()).toList()));
       }
     }
@@ -324,6 +404,18 @@ class AppState extends ChangeNotifier {
   Future<void> setDockerMirror(String mirror) async {
     dockerMirror = mirror.trim();
     await _prefs.setString(_kDockerMirror, dockerMirror);
+    notifyListeners();
+  }
+
+  Future<void> setUnifyAccent(bool enabled) async {
+    unifyAccent = enabled;
+    await _prefs.setBool(_kUnifyAccent, enabled);
+    notifyListeners();
+  }
+
+  void setHomeEditing(bool editing) {
+    if (homeEditing == editing) return;
+    homeEditing = editing;
     notifyListeners();
   }
 
@@ -431,6 +523,57 @@ class AppState extends ChangeNotifier {
     photoSource = source;
     await _prefs.setString(_kPhotoSource, jsonEncode(source.toJson()));
     _trustPhotoHost();
+    notifyListeners();
+  }
+
+  Future<void> _savePackageSources() async {
+    await _prefs.setString(_kPackageSources, jsonEncode(packageSources.map((e) => e.toJson()).toList()));
+  }
+
+  Future<void> addPackageSource(PackageSource source) async {
+    packageSources = [...packageSources, source];
+    await _savePackageSources();
+    notifyListeners();
+  }
+
+  Future<void> updatePackageSource(PackageSource source) async {
+    final index = packageSources.indexWhere((s) => s.id == source.id);
+    if (index >= 0) packageSources[index] = source;
+    await _savePackageSources();
+    notifyListeners();
+  }
+
+  Future<void> removePackageSource(String id) async {
+    packageSources = packageSources.where((s) => s.id != id).toList();
+    await _savePackageSources();
+    notifyListeners();
+  }
+
+  Future<void> setDockerIcon(String key, String url) async {
+    if (url.trim().isEmpty) {
+      dockerIcons.remove(key);
+    } else {
+      dockerIcons[key] = url.trim();
+    }
+    await _prefs.setString(_kDockerIcons, jsonEncode(dockerIcons));
+    notifyListeners();
+  }
+
+  Future<void> setCatalogCommunity(bool enabled) async {
+    catalogIncludeCommunity = enabled;
+    await _prefs.setBool(_kCatalogCommunity, enabled);
+    notifyListeners();
+  }
+
+  Future<void> toggleQuickEntry(String key) async {
+    if (!hiddenQuickEntries.add(key)) hiddenQuickEntries.remove(key);
+    await _prefs.setStringList(_kHiddenQuick, hiddenQuickEntries.toList());
+    notifyListeners();
+  }
+
+  Future<void> setVideoSource(VideoSource source) async {
+    videoSource = source;
+    await _prefs.setString(_kVideoSource, jsonEncode(source.toJson()));
     notifyListeners();
   }
 

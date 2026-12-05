@@ -27,6 +27,10 @@ class DsmServer {
   final String? note;
   final String? sid;
   final String? cookie;
+  /// 用户勾选择了「后续无需验证」。
+  final bool trustDevice;
+  /// DSM 下发的 did；下次登录带 device_id 可跳过两步验证。
+  final String? deviceId;
 
   const DsmServer({
     required this.host,
@@ -40,24 +44,39 @@ class DsmServer {
     this.note,
     this.sid,
     this.cookie,
+    this.trustDevice = false,
+    this.deviceId,
   });
 
   String get baseUrl => '${https ? 'https' : 'http'}://$host:$port';
 
   String get displayName => (note != null && note!.isNotEmpty) ? note! : host;
 
-  DsmServer copyWith({String? password, bool? autoLogin, String? sid, String? cookie, String? note}) => DsmServer(
+  DsmServer copyWith({
+    String? password,
+    bool? autoLogin,
+    String? sid,
+    String? cookie,
+    String? note,
+    bool? trustDevice,
+    String? deviceId,
+    bool clearPassword = false,
+    bool clearDeviceId = false,
+  }) =>
+      DsmServer(
         host: host,
         port: port,
         https: https,
         trustSelfSigned: trustSelfSigned,
         account: account,
-        password: password ?? this.password,
+        password: clearPassword ? null : password ?? this.password,
         autoLogin: autoLogin ?? this.autoLogin,
         rememberPassword: rememberPassword,
         note: note ?? this.note,
         sid: sid ?? this.sid,
         cookie: cookie ?? this.cookie,
+        trustDevice: trustDevice ?? this.trustDevice,
+        deviceId: clearDeviceId ? null : deviceId ?? this.deviceId,
       );
 
 
@@ -73,6 +92,8 @@ class DsmServer {
         'note': note,
         'sid': sid,
         'cookie': cookie,
+        'trust_device': trustDevice,
+        'device_id': deviceId,
       };
 
   factory DsmServer.fromJson(Map<String, dynamic> json) => DsmServer(
@@ -87,6 +108,25 @@ class DsmServer {
         note: json['note'] as String?,
         sid: json['sid'] as String?,
         cookie: json['cookie'] as String?,
+        trustDevice: json['trust_device'] == true,
+        deviceId: json['device_id'] as String?,
+      );
+}
+
+/// 用户维护的套件源记录（DSM 内置源之外的自定义源）。
+class PackageSource {
+  final String id;
+  final String name;
+  final String url;
+  final bool enabled;
+  const PackageSource({required this.id, required this.name, required this.url, this.enabled = true});
+
+  Map<String, dynamic> toJson() => {'id': id, 'name': name, 'url': url, 'enabled': enabled};
+  factory PackageSource.fromJson(Map<String, dynamic> json) => PackageSource(
+        id: _asString(json['id']),
+        name: _asString(json['name']),
+        url: _asString(json['url']),
+        enabled: json['enabled'] != false,
       );
 }
 
@@ -635,7 +675,16 @@ class ScheduledTask {
   final String nextRun;
   final String lastStatus;
   final bool enabled;
-  const ScheduledTask({required this.id, required this.name, this.nextRun = '', this.lastStatus = '', this.enabled = true});
+  /// list 接口返回的原始配置，供 save 编辑时回填。
+  final Map<String, dynamic> raw;
+  const ScheduledTask({
+    required this.id,
+    required this.name,
+    this.nextRun = '',
+    this.lastStatus = '',
+    this.enabled = true,
+    this.raw = const {},
+  });
 
   factory ScheduledTask.fromJson(Map<String, dynamic> d) => ScheduledTask(
         id: _asString(d['id']),
@@ -643,6 +692,7 @@ class ScheduledTask {
         nextRun: _asString(d['next_trigger_time']),
         lastStatus: d['last_run_status'] is num ? '${d['last_run_status']}' : _asString(d['last_run_status']),
         enabled: d['enabled'] != false,
+        raw: d,
       );
 }
 
@@ -864,6 +914,50 @@ class PhotoSource {
       );
 }
 
+/// 视频来源：DSM 指定文件夹 / Emby / Jellyfin。
+enum VideoSourceType { none, folder, emby, jellyfin }
+
+class VideoSource {
+  final VideoSourceType type;
+  final String folderPath;
+  final String serverUrl;
+  final String apiKey;
+  final bool trustSelfSigned;
+
+  const VideoSource({
+    this.type = VideoSourceType.none,
+    this.folderPath = '',
+    this.serverUrl = '',
+    this.apiKey = '',
+    this.trustSelfSigned = true,
+  });
+
+  bool get configured => type != VideoSourceType.none;
+
+  String get label => switch (type) {
+        VideoSourceType.none => '未配置',
+        VideoSourceType.folder => folderPath.isEmpty ? '视频目录' : folderPath,
+        VideoSourceType.emby => 'Emby',
+        VideoSourceType.jellyfin => 'Jellyfin',
+      };
+
+  Map<String, dynamic> toJson() => {
+        'type': type.name,
+        'folder_path': folderPath,
+        'server_url': serverUrl,
+        'api_key': apiKey,
+        'trust_self_signed': trustSelfSigned,
+      };
+
+  factory VideoSource.fromJson(Map<String, dynamic> json) => VideoSource(
+        type: VideoSourceType.values.firstWhere((e) => e.name == json['type'], orElse: () => VideoSourceType.none),
+        folderPath: _asString(json['folder_path']),
+        serverUrl: _asString(json['server_url']),
+        apiKey: _asString(json['api_key']),
+        trustSelfSigned: json['trust_self_signed'] != false,
+      );
+}
+
 class PhotoItem {
   final String id;
   final String name;
@@ -988,19 +1082,139 @@ class PackageVolume {
       );
 }
 
+/// 分享链接的来源标签，用于统一管理不同服务生成的链接。
+enum ShareSource { dsmFile, synologyPhotos, immich }
+
+extension ShareSourceLabel on ShareSource {
+  String get label => switch (this) {
+        ShareSource.dsmFile => 'DSM 文件',
+        ShareSource.synologyPhotos => 'Synology Photos',
+        ShareSource.immich => 'Immich',
+      };
+}
+
 class SharedLink {
   final String id;
   final String url;
   final String expireDate;
   final String owner;
-  const SharedLink({required this.id, required this.url, this.expireDate = '', this.owner = ''});
+  /// 链接来源；默认 DSM File Station（兼容原生链接）。
+  final ShareSource source;
+  /// 该链接展示用的标题（照片名 / 文件名）。
+  final String title;
+  /// Immich 链接所需的操作信息（服务地址与 API Key）。
+  final String immichUrl;
+  final String immichKey;
+  final bool trustSelfSigned;
+  /// 文件后缀（小写，不含点），用于按类型筛选；空表示未知。
+  final String fileExt;
+  /// 创建时刻的毫秒时间戳；0 表示未知（如 DSM 原生链接未提供）。
+  final int createdAt;
+  /// DSM 文件路径，运行时用于重建缩略图（sid 会过期，不存绝对 URL）。
+  final String filePath;
+  /// Immich 资源 id，运行时用于重建缩略图。
+  final String immichAssetId;
+  const SharedLink({
+    required this.id,
+    required this.url,
+    this.expireDate = '',
+    this.owner = '',
+    this.source = ShareSource.dsmFile,
+    this.title = '',
+    this.immichUrl = '',
+    this.immichKey = '',
+    this.trustSelfSigned = true,
+    this.fileExt = '',
+    this.createdAt = 0,
+    this.filePath = '',
+    this.immichAssetId = '',
+  });
 
-  factory SharedLink.fromJson(Map<String, dynamic> d) => SharedLink(
+  /// 从名称里提取小写后缀（不含点）。
+  static String extFrom(String name) {
+    final m = RegExp(r'\.([a-zA-Z0-9]{1,8})$').firstMatch(name.trim());
+    return m?.group(1)?.toLowerCase() ?? '';
+  }
+
+  SharedLink copyWith({
+    String? id,
+    String? url,
+    String? expireDate,
+    String? owner,
+    ShareSource? source,
+    String? title,
+    String? immichUrl,
+    String? immichKey,
+    bool? trustSelfSigned,
+    String? fileExt,
+    int? createdAt,
+    String? filePath,
+    String? immichAssetId,
+  }) => SharedLink(
+        id: id ?? this.id,
+        url: url ?? this.url,
+        expireDate: expireDate ?? this.expireDate,
+        owner: owner ?? this.owner,
+        source: source ?? this.source,
+        title: title ?? this.title,
+        immichUrl: immichUrl ?? this.immichUrl,
+        immichKey: immichKey ?? this.immichKey,
+        trustSelfSigned: trustSelfSigned ?? this.trustSelfSigned,
+        fileExt: fileExt ?? this.fileExt,
+        createdAt: createdAt ?? this.createdAt,
+        filePath: filePath ?? this.filePath,
+        immichAssetId: immichAssetId ?? this.immichAssetId,
+      );
+
+  factory SharedLink.fromJson(Map<String, dynamic> d) {
+    final title = _asString(d['title']);
+    final owner = _asString(d['link_owner'] ?? d['owner']);
+    var ext = _asString(d['file_ext']);
+    if (ext.isEmpty) ext = extFrom(title.isNotEmpty ? title : owner);
+    return SharedLink(
         id: _asString(d['id'] ?? d['link_id']),
         url: _asString(d['url'] ?? d['link_url']),
         expireDate: _asString(d['expire_date'] ?? d['date_expired']),
-        owner: _asString(d['link_owner'] ?? d['owner']),
+        owner: owner,
+        source: ShareSource.values.firstWhere(
+          (e) => e.name == d['source'],
+          orElse: () => ShareSource.dsmFile,
+        ),
+        title: title,
+        immichUrl: _asString(d['immich_url']),
+        immichKey: _asString(d['immich_key']),
+        trustSelfSigned: d['trust_self_signed'] != false,
+        fileExt: ext,
+        createdAt: (d['created_at'] as num?)?.toInt() ?? 0,
+        filePath: _asString(d['file_path']),
+        immichAssetId: _asString(d['immich_asset_id']),
       );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'url': url,
+        'expire_date': expireDate,
+        'owner': owner,
+        'source': source.name,
+        'title': title,
+        'immich_url': immichUrl,
+        'immich_key': immichKey,
+        'trust_self_signed': trustSelfSigned,
+        'file_ext': fileExt,
+        'created_at': createdAt,
+        'file_path': filePath,
+        'immich_asset_id': immichAssetId,
+      };
+}
+
+/// Docker 挂载映射（宿主目录 <-> 容器目录）。
+class DockerMount {
+  final String hostPath;
+  final String containerPath;
+  final bool readOnly;
+
+  const DockerMount({required this.hostPath, required this.containerPath, this.readOnly = false});
 }
 
 class DockerContainer {
@@ -1012,6 +1226,13 @@ class DockerContainer {
   final double cpu;
   final int memory;
 
+  /// 卷挂载（容器详情接口返回，列表接口没有）。
+  final List<DockerMount> mounts;
+
+  /// 启动命令 / 自动重启 / 特权模式等附加信息（可能为空）。
+  final String command;
+  final bool autoRestart;
+
   const DockerContainer({
     required this.name,
     this.status = '',
@@ -1020,6 +1241,9 @@ class DockerContainer {
     this.ports = '',
     this.cpu = 0,
     this.memory = 0,
+    this.mounts = const [],
+    this.command = '',
+    this.autoRestart = false,
   });
 
   bool get isRunning => _normalized == 'running';
@@ -1050,6 +1274,9 @@ class DockerContainer {
         ports: ports,
         cpu: cpu ?? this.cpu,
         memory: memory ?? this.memory,
+        mounts: mounts,
+        command: command,
+        autoRestart: autoRestart,
       );
 }
 
