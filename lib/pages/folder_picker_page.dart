@@ -13,7 +13,8 @@ import '../widgets/ui_kit.dart';
 /// 选择一个 DSM 文件夹作为相册来源。
 class FolderPickerPage extends StatefulWidget {
   final String initialPath;
-  const FolderPickerPage({super.key, this.initialPath = '/'});
+  final String title;
+  const FolderPickerPage({super.key, this.initialPath = '/', this.title = '选择目录'});
 
   @override
   State<FolderPickerPage> createState() => _FolderPickerPageState();
@@ -70,7 +71,8 @@ class _FolderPickerPageState extends State<FolderPickerPage> {
   }
 
   Future<void> _up() async {
-    if (_atRoot) {
+    // 从指定目录进入时，返回到起点就直接退出，避免要连按两次才回去。
+    if (_atRoot || _path == widget.initialPath) {
       Navigator.of(context).pop();
       return;
     }
@@ -82,12 +84,13 @@ class _FolderPickerPageState extends State<FolderPickerPage> {
   Future<void> _createFolder() async {
     final name = await showInputDialog(context, title: '新建文件夹', hint: '文件夹名称');
     if (name == null) return;
+    if (!mounted) return;
     try {
       await context.read<AppState>().service!.createFolder(_path, name);
       if (mounted) showToast(context, '已创建「$name」');
       await _load();
     } on DsmException catch (e) {
-      if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+      if (mounted) showErrorToast(context, e.message);
     }
   }
 
@@ -100,7 +103,7 @@ class _FolderPickerPageState extends State<FolderPickerPage> {
         child: Column(
           children: [
             DetailHeader(
-              title: '选择相册目录',
+              title: widget.title,
               subtitle: _atRoot ? '选择一个共享文件夹' : _path,
               onBack: _up,
               actions: [
@@ -154,7 +157,9 @@ class _FolderPickerPageState extends State<FolderPickerPage> {
                                         width: 40,
                                         height: 40,
                                         decoration: BoxDecoration(
-                                          gradient: const LinearGradient(colors: [Color(0xFF6FB6FF), Color(0xFF2F7CFF)]),
+                                          gradient: LinearGradient(
+                                            colors: unifiedAccentColors(context, const [Color(0xFF6FB6FF), Color(0xFF2F7CFF)]),
+                                          ),
                                           borderRadius: BorderRadius.circular(13),
                                         ),
                                         child: const Icon(Icons.folder_rounded, size: 20, color: Colors.white),

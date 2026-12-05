@@ -8,6 +8,12 @@ import '../dsm/dsm_client.dart';
 import '../dsm/models.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
+import '../pages/file_viewer_page.dart';
+import '../pages/folder_picker_page.dart';
+import '../pages/photos_page.dart';
+import '../video/media_server_client.dart';
+import '../video/video_player_page.dart';
+import '../audio/audio_player_page.dart';
 import '../widgets/app_icon_tile.dart';
 import '../widgets/feedback.dart';
 import '../widgets/file_visual.dart';
@@ -32,6 +38,7 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
   bool _loading = true;
   String? _error;
   String _query = '';
+  bool _previewMode = false;
   final _searchController = TextEditingController();
 
   static String _nameOf(String path) {
@@ -116,14 +123,127 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
     if (name == null) return;
     await _perform(() async {
       await context.read<AppState>().service!.createFolder(_path, name);
+      if (!mounted) return;
       showToast(context, '已创建「$name」');
       await _load();
     });
   }
 
+  /// 新建空文件：通过上传 0 字节内容实现（DSM WebAPI 无直接建空文件接口）。
+  Future<void> _newFile() async {
+    final name = await showInputDialog(context, title: '新建文件', hint: '文件名，例如 notes.txt');
+    if (name == null || name.trim().isEmpty) return;
+    await _perform(() async {
+      await context.read<AppState>().service!.client.uploadStream(
+            filename: name.trim(),
+            stream: Stream.value(<int>[]),
+            length: 0,
+            destDir: _path,
+          );
+      if (!mounted) return;
+      showToast(context, '已创建「${name.trim()}」');
+      await _load();
+    });
+  }
+
+  /// 解压：点击后让用户选择「当前文件夹」或「指定位置」。
+  /// 三个按钮都放在内容区里等宽竖排，避免 AlertDialog actions 因主题最小尺寸导致大小不一。
+  Future<void> _extract(FileEntry entry) async {
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) {
+        final c = ctx.colors;
+        return AlertDialog(
+          title: Text('解压「${entry.name}」', style: ctx.texts.titleMedium),
+          content: SizedBox(
+            width: 280,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text('请选择解压后的目标位置。', style: ctx.texts.bodySmall?.copyWith(color: c.textTertiary)),
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(44)),
+                  onPressed: () => Navigator.pop(ctx, 'current'),
+                  icon: const Icon(Icons.folder_open_rounded, size: 18),
+                  label: const Text('解压到当前文件夹'),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(44)),
+                  onPressed: () => Navigator.pop(ctx, 'pick'),
+                  icon: const Icon(Icons.drive_folder_upload_outlined, size: 18),
+                  label: const Text('选择其他位置'),
+                ),
+                const SizedBox(height: 8),
+                TextButton(
+                  style: TextButton.styleFrom(minimumSize: const Size.fromHeight(44)),
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('取消'),
+                ),
+              ],
+            ),
+          ),
+          contentPadding: const EdgeInsets.fromLTRB(22, 18, 22, 20),
+        );
+      },
+    );
+    if (choice == null) return;
+    if (!mounted) return;
+    String dest;
+    if (choice == 'current') {
+      dest = _path;
+    } else {
+      // 从当前目录开始选择，返回键在起点直接退出。
+      final picked = await Navigator.of(context).push<String>(appRoute(FolderPickerPage(initialPath: _path, title: '选择解压位置')));
+      if (picked == null) return;
+      dest = picked;
+    }
+    await _perform(() async {
+      await context.read<AppState>().service!.extract(entry.path, dest, overwrite: true);
+      if (!mounted) return;
+      showToast(context, '已解压到 $dest');
+      await _load();
+    });
+  }
+
+  /// 右下角主按钮：展开上传 / 新建文件夹 / 新建文件 / 预览开关。
+  void _showActions() {
+    showAppSheet(
+      context,
+      title: '文件操作',
+      subtitle: '当前位置：$_path',
+      children: [
+        SheetAction(icon: Icons.upload_rounded, label: '上传文件', subtitle: '从本机选择文件上传', onTap: () {
+          Navigator.pop(context);
+          _upload();
+        }),
+        SheetAction(icon: Icons.create_new_folder_outlined, label: '新建文件夹', onTap: () {
+          Navigator.pop(context);
+          _newFolder();
+        }),
+        SheetAction(icon: Icons.note_add_outlined, label: '新建文件', subtitle: '创建一个空文件', onTap: () {
+          Navigator.pop(context);
+          _newFile();
+        }),
+        SheetAction(
+          icon: _previewMode ? Icons.view_list_rounded : Icons.grid_view_rounded,
+          label: _previewMode ? '列表视图' : '九宫格视图',
+          subtitle: _previewMode ? '切换为逐行列表' : '切换为缩略图九宫格',
+          onTap: () {
+            Navigator.pop(context);
+            setState(() => _previewMode = !_previewMode);
+          },
+        ),
+      ],
+    );
+  }
+
   Future<void> _upload() async {
     final files = await FilePicker.pickFiles();
     if (files.isEmpty) return;
+    if (!mounted) return;
     final service = context.read<AppState>().service!;
     final progress = ValueNotifier<double>(0);
     final status = ValueNotifier<String>('准备上传…');
@@ -185,7 +305,7 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
     if (elapsed < const Duration(milliseconds: 700)) {
       await Future<void>.delayed(const Duration(milliseconds: 700) - elapsed);
     }
-    if (dialogContext != null && Navigator.of(dialogContext!).canPop()) {
+    if (dialogContext != null && dialogContext!.mounted && Navigator.of(dialogContext!).canPop()) {
       Navigator.of(dialogContext!).pop();
     }
     progress.dispose();
@@ -213,19 +333,81 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
     try {
       await action();
     } on DsmException catch (e) {
-      if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+      if (mounted) showErrorToast(context, e.message);
     } catch (e) {
       if (mounted) showToast(context, '$e', icon: Icons.error_outline_rounded);
     }
   }
 
+  /// 用相册的通用查看页打开图片，支持同目录左右滑动、分享/生成链接/保存。
+  void _openImage(FileEntry entry) {
+    final service = context.read<AppState>().service;
+    final images = _visible.where((e) => !e.isDir && e.kind == FileKind.image).toList();
+    PhotoItem toItem(FileEntry e) => PhotoItem(
+          id: e.path,
+          name: e.name,
+          size: e.size,
+          takenAt: e.mtime,
+          createdAt: e.mtime,
+          path: e.path,
+          thumbUrl: service?.thumbnailUri(e.path, size: 'small').toString() ?? '',
+          originalUrl: service?.downloadUri(e.path, open: true).toString() ?? '',
+        );
+    final index = images.indexWhere((e) => e.path == entry.path);
+    Navigator.of(context).push(appRoute(PhotoViewerPage(
+      items: images.map(toItem).toList(),
+      initialIndex: index < 0 ? 0 : index,
+      sourceType: PhotoSourceType.folder,
+    )));
+  }
+
   Future<void> _open(FileEntry entry) async {
     if (entry.isDir) return _enterFolder(entry);
     if (entry.kind == FileKind.image) {
-      Navigator.of(context).push(appRoute(_ImagePreviewPage(name: entry.name, path: entry.path)));
+      _openImage(entry);
+      return;
+    }
+    if (entry.kind == FileKind.video) {
+      _openVideo(entry);
+      return;
+    }
+    if (entry.kind == FileKind.audio) {
+      _openAudio(entry);
+      return;
+    }
+    if (entry.kind == FileKind.document) {
+      Navigator.of(context).push(appRoute(FileViewerPage(entry: entry)));
+      return;
+    }
+    if (entry.kind == FileKind.archive) {
+      // 压缩包不做预览（大包解析会卡顿），直接让用户选择解压方式。
+      _extract(entry);
       return;
     }
     _showFileActions(entry);
+  }
+
+  void _openVideo(FileEntry entry) {
+    final service = context.read<AppState>().service;
+    if (service == null) return;
+    final item = VideoItem(
+      id: entry.path,
+      name: entry.name,
+      streamUrl: service.downloadUri(entry.path, open: true).toString(),
+      path: entry.path,
+      size: entry.size,
+    );
+    Navigator.of(context).push(appRoute(VideoPlayerPage(item: item)));
+  }
+
+  void _openAudio(FileEntry entry) {
+    final tracks = _visible.where((e) => !e.isDir && e.kind == FileKind.audio).toList();
+    if (tracks.isEmpty) return;
+    final index = tracks.indexWhere((e) => e.path == entry.path);
+    Navigator.of(context).push(appRoute(AudioPlayerPage(
+      tracks: tracks,
+      initialIndex: index < 0 ? 0 : index,
+    )));
   }
 
   void _showFileActions(FileEntry entry) {
@@ -243,6 +425,11 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
             _shareLink(entry);
           },
         ),
+        if (!entry.isDir && entry.kind == FileKind.archive)
+          SheetAction(icon: Icons.unarchive_rounded, label: '解压', subtitle: '选择解压目标位置', onTap: () {
+            Navigator.pop(context);
+            _extract(entry);
+          }),
         if (!entry.isDir)
           SheetAction(
             icon: Icons.download_rounded,
@@ -261,6 +448,7 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
             if (name == null) return;
             await _perform(() async {
               await context.read<AppState>().service!.rename(entry.path, name);
+              if (!mounted) return;
               showToast(context, '已重命名');
               await _load();
             });
@@ -302,6 +490,7 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
             if (!ok) return;
             await _perform(() async {
               await context.read<AppState>().service!.delete([entry.path]);
+              if (!mounted) return;
               showToast(context, '已删除');
               await _load();
             });
@@ -387,7 +576,7 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
         ],
       );
     } on DsmException catch (e) {
-      if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+      if (mounted) showErrorToast(context, e.message);
     }
   }
   @override
@@ -406,12 +595,6 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
               onBack: _goUp,
               actions: [
                 CircleIconButton(icon: Icons.refresh_rounded, onTap: _load, size: 20),
-                const SizedBox(width: 2),
-                CircleIconButton(
-                  icon: Icons.create_new_folder_outlined,
-                  onTap: _newFolder,
-                  size: 20,
-                ),
               ],
             ),
             Padding(
@@ -429,13 +612,13 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
       floatingActionButton: Padding(
         padding: const EdgeInsets.only(bottom: 10),
         child: FloatingActionButton.extended(
-          onPressed: _upload,
+          onPressed: _showActions,
           backgroundColor: c.primary,
           foregroundColor: Colors.white,
           elevation: 3,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-          icon: const Icon(Icons.upload_rounded, size: 20),
-          label: Text('上传', style: context.texts.titleSmall?.copyWith(color: Colors.white)),
+          icon: const Icon(Icons.add_rounded, size: 22),
+          label: Text('新建', style: context.texts.titleSmall?.copyWith(color: Colors.white)),
         ),
       ),
     );
@@ -443,6 +626,8 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
 
   Widget _buildBody(List<FileEntry> entries) {
     final c = context.colors;
+    final service = context.read<AppState>().service;
+    final thumbHeaders = service?.imageHeaders ?? const <String, String>{};
     if (_loading) {
       return Center(child: SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.4, color: c.primary)));
     }
@@ -478,23 +663,60 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
             await _load();
           }),
           const SizedBox(height: 6),
-          SoftCard(
-            padding: const EdgeInsets.symmetric(vertical: 5),
-            child: Column(
-              children: [
-                for (var i = 0; i < entries.length && i < 400; i++) ...[
-                  if (i > 0) Divider(height: 1, indent: 68, color: c.border.withValues(alpha: 0.55)),
-                  FileEntryTile(
-                    entry: entries[i],
-                    onTap: () => _open(entries[i]),
-                    onMore: () => _showFileActions(entries[i]),
-                    showMore: false,
-                    trailing: Icon(Icons.chevron_right_rounded, size: 17, color: c.textTertiary.withValues(alpha: 0.7)),
+          if (_previewMode)
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, mainAxisSpacing: 10, crossAxisSpacing: 10, childAspectRatio: 0.82),
+              itemCount: entries.length > 400 ? 400 : entries.length,
+              itemBuilder: (context, i) {
+                final e = entries[i];
+                final thumbUri = e.kind == FileKind.image ? service?.thumbnailUri(e.path, size: 'small') : null;
+                return GestureDetector(
+                  onTap: () => _open(e),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: Container(
+                      decoration: BoxDecoration(color: c.surfaceAlt, borderRadius: BorderRadius.circular(14)),
+                      child: Column(
+                        children: [
+                          Expanded(
+                            child: thumbUri != null
+                                ? Image.network(thumbUri.toString(), headers: thumbHeaders, fit: BoxFit.cover, width: double.infinity, cacheWidth: 360,
+                                    errorBuilder: (_, __, ___) => Icon(visualFor(e.kind, extension: e.extension).icon, size: 34, color: c.textTertiary))
+                                : Center(child: Icon(visualFor(e.kind, extension: e.extension).icon, size: 34, color: e.kind == FileKind.image ? c.textTertiary : c.primary)),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                            child: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: context.texts.labelSmall?.copyWith(fontSize: 10.5)),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
+                );
+              },
+            )
+          else
+            SoftCard(
+              padding: const EdgeInsets.symmetric(vertical: 5),
+              child: Column(
+                children: [
+                  for (var i = 0; i < entries.length && i < 400; i++) ...[
+                    if (i > 0) Divider(height: 1, indent: 68, color: c.border.withValues(alpha: 0.55)),
+                    FileEntryTile(
+                      entry: entries[i],
+                      onTap: () => _open(entries[i]),
+                      onMore: () => _showFileActions(entries[i]),
+                      showMore: false,
+                      thumbnailUrl: entries[i].kind == FileKind.image ? service?.thumbnailUri(entries[i].path, size: 'small').toString() : null,
+                      thumbnailHeaders: thumbHeaders,
+                      trailing: Icon(Icons.chevron_right_rounded, size: 17, color: c.textTertiary.withValues(alpha: 0.7)),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
-          ),
         ],
       ),
     );
@@ -544,65 +766,3 @@ class _PathChips extends StatelessWidget {
     );
   }
 }
-
-class _ImagePreviewPage extends StatelessWidget {
-  final String name;
-  final String path;
-  const _ImagePreviewPage({required this.name, required this.path});
-
-  @override
-  Widget build(BuildContext context) {
-    final state = context.watch<AppState>();
-    final uri = state.demo ? null : state.service?.downloadUri(path, open: true);
-    return Scaffold(
-      backgroundColor: const Color(0xFF0A0C12),
-      body: SafeArea(
-        child: Column(
-          children: [
-            DetailHeader(
-              title: name,
-              showBack: true,
-              actions: const [],
-            ),
-            Expanded(
-              child: uri == null
-                  ? Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(Icons.image_rounded, size: 56, color: Colors.white24),
-                          const SizedBox(height: 12),
-                          Text('演示模式不加载真实图片', style: context.texts.bodySmall?.copyWith(color: Colors.white38)),
-                        ],
-                      ),
-                    )
-                  : InteractiveViewer(
-                      minScale: 0.8,
-                      maxScale: 4,
-                      child: Center(
-                        child: Image.network(
-                          uri.toString(),
-                          fit: BoxFit.contain,
-                          loadingBuilder: (context, child, progress) {
-                            if (progress == null) return child;
-                            return const Center(child: CircularProgressIndicator(strokeWidth: 2.2, color: Colors.white54));
-                          },
-                          errorBuilder: (context, error, stack) => Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(Icons.broken_image_rounded, size: 52, color: Colors.white24),
-                              const SizedBox(height: 10),
-                              Text('图片加载失败', style: context.texts.bodySmall?.copyWith(color: Colors.white38)),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-

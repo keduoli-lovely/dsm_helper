@@ -156,6 +156,7 @@ class _FilesPageState extends State<FilesPage> {
     if (target == null || !mounted) return;
     final files = await FilePicker.pickFiles();
     if (files.isEmpty) return;
+    if (!mounted) return;
     final service = context.read<AppState>().service!;
     final progress = ValueNotifier<double>(0);
     final status = ValueNotifier<String>('准备上传…');
@@ -219,7 +220,7 @@ class _FilesPageState extends State<FilesPage> {
     if (elapsed < const Duration(milliseconds: 700)) {
       await Future<void>.delayed(const Duration(milliseconds: 700) - elapsed);
     }
-    if (dialogContext != null && Navigator.of(dialogContext!).canPop()) {
+    if (dialogContext != null && dialogContext!.mounted && Navigator.of(dialogContext!).canPop()) {
       Navigator.of(dialogContext!).pop();
     }
     progress.dispose();
@@ -477,7 +478,9 @@ class _ShareCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final visual = _visualForShare(share.name);
+    final baseColors = _visualForShare(share.name);
+    final visual = unifiedAccentColors(context, baseColors);
+    final iconAsset = _assetForShare(share.name);
     return SoftCard(
       padding: const EdgeInsets.all(14),
       radius: 22,
@@ -495,7 +498,13 @@ class _ShareCard extends StatelessWidget {
                   borderRadius: BorderRadius.circular(14),
                   boxShadow: [BoxShadow(color: visual.last.withValues(alpha: 0.26), blurRadius: 12, offset: const Offset(0, 5))],
                 ),
-                child: Icon(_iconForShare(share.name), size: 21, color: Colors.white),
+                // 品牌 logo 与其它图标同一套渐变块，并染成白色保持一致。
+                child: iconAsset != null
+                    ? Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Image.asset(iconAsset, fit: BoxFit.contain, color: Colors.white, colorBlendMode: BlendMode.srcIn),
+                      )
+                    : Icon(_iconForShare(share.name), size: 21, color: Colors.white),
               ),
               const Spacer(),
               Icon(Icons.chevron_right_rounded, size: 17, color: c.textTertiary.withValues(alpha: 0.7)),
@@ -533,6 +542,13 @@ class _ShareCard extends StatelessWidget {
       return const [Color(0xFFFFB86B), Color(0xFFFF8F2E)];
     }
     return const [Color(0xFF6FB6FF), Color(0xFF2F7CFF)];
+  }
+
+  /// 特定共享文件夹使用真实品牌图标（如 docker）。
+  String? _assetForShare(String name) {
+    final lower = name.toLowerCase();
+    if (lower == 'docker' || lower.contains('docker')) return 'assets/icons/docker.png';
+    return null;
   }
 
   IconData _iconForShare(String name) {
