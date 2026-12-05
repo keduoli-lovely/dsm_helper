@@ -65,11 +65,13 @@ class _SettingsPageState extends State<SettingsPage> {
       danger: true,
     );
     if (!ok) return;
+    // 弹窗是异步的：关闭后页面可能已卸载，先确认 mounted 再用 context。
+    if (!mounted) return;
     try {
       await context.read<AppState>().service!.power(action);
       if (mounted) showToast(context, isShutdown ? '已发送关机指令' : '已发送重启指令');
     } on DsmException catch (e) {
-      if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+      if (mounted) showErrorToast(context, e.message);
     }
   }
 
@@ -89,6 +91,7 @@ class _SettingsPageState extends State<SettingsPage> {
       danger: true,
     );
     if (!ok) return;
+    if (!mounted) return;
     await context.read<AppState>().signOut(forgetPassword: true);
   }
 
@@ -284,6 +287,15 @@ class _SettingsPageState extends State<SettingsPage> {
                           ),
                         _CustomColorDot(onTap: () => _showCustomColor(state)),
                       ],
+                    ),
+                    const SizedBox(height: 14),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: Text('统一图标颜色', style: context.texts.titleSmall),
+                      subtitle: Text('开启后所有功能图标背景统一使用主题颜色', style: context.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5)),
+                      value: state.unifyAccent,
+                      onChanged: (v) => state.setUnifyAccent(v),
                     ),
                   ],
                 ),
