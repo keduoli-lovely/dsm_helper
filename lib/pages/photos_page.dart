@@ -20,10 +20,16 @@ import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_icon_tile.dart';
 import '../widgets/feedback.dart';
+import '../widgets/server_link_dialog.dart';
 import '../widgets/share_sheet.dart';
+import '../widgets/shared_link_store.dart';
 import '../widgets/surfaces.dart';
 import '../widgets/ui_kit.dart';
 import 'folder_picker_page.dart';
+
+/// 切换来源时是否需要弹窗确认（当前已有来源且与新来源类型不同）。
+bool needsSourceSwitchConfirm(PhotoSource current, PhotoSource next) =>
+    current.configured && next.configured && current.type != next.type;
 
 class PhotosPage extends StatefulWidget {
   const PhotosPage({super.key});
@@ -59,8 +65,17 @@ class _PhotosPageState extends State<PhotosPage> {
       if (!mounted) return;
       if (_items.isEmpty) {
         await _load(reset: true);
-      } else {
-        setState(() => _loading = false);
+        return;
+      }
+      // 缓存命中：先展示缓存实现秒开。
+      setState(() => _loading = false);
+      // 但 Synology Photos / Immich 依赖外部服务或 DSM 套件：套件被停用、
+      // 会话变更等都会让缓存里的缩略图 URL 失效（表现为一堆占位图）。
+      // 后台做一次轻量探活，失败则清掉该来源缓存并转为错误态，
+      // 保证「不可访问」时不会继续展示失效缓存。
+      final source = context.read<AppState>().photoSource;
+      if (source.type == PhotoSourceType.synologyPhotos || source.type == PhotoSourceType.immich) {
+        await _revalidateCachedSource(source);
       }
     });
     _scroll.addListener(_onScroll);
@@ -69,10 +84,16 @@ class _PhotosPageState extends State<PhotosPage> {
   Future<void> _restoreCache() async {
     final source = context.read<AppState>().photoSource;
     if (!source.configured) return;
+    // 在 await 之前取出 service，避免 async gap 后读 context。
+    final service = context.read<AppState>().service;
     final key = _cacheKey(source);
     final memory = _cache[key];
     if (memory != null && memory.items.isNotEmpty) {
-      _items.addAll(memory.items);
+      // 内存缓存里的 URL 可能带着上一次会话的 sid，必须用当前会话重建，
+      // 否则切换到别的 DSM 账号 / 重新登录后这些 URL 会全部失效。
+      final refreshed = service == null ? memory.items : memory.items.map(service.refreshPhotoItem).toList();
+      _items.addAll(refreshed);
+      _seen.addAll(refreshed.map((e) => e.id));
       _hasMore = memory.hasMore;
       _loading = false;
       return;
@@ -82,7 +103,6 @@ class _PhotosPageState extends State<PhotosPage> {
       final raw = prefs.getString('photo_index_v2_$key');
       if (raw == null || raw.isEmpty) return;
       final list = jsonDecode(raw) as List;
-      final service = context.read<AppState>().service;
       final items = list.whereType<Map>().map((e) {
         final item = PhotoItem.fromJson(e.cast<String, dynamic>());
         if (service == null) return item;
@@ -91,6 +111,7 @@ class _PhotosPageState extends State<PhotosPage> {
       if (items.isEmpty || !mounted) return;
       setState(() {
         _items.addAll(items);
+        _seen.addAll(items.map((e) => e.id));
         _loading = false;
         _hasMore = false;
       });
@@ -105,6 +126,34 @@ class _PhotosPageState extends State<PhotosPage> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('photo_index_v2_$key', jsonEncode(_items.take(5000).map((e) => e.toJson()).toList()));
     } catch (_) {}
+  }
+
+  /// 缓存命中后的后台探活：用 1 条数据的轻量请求确认来源仍可访问。
+  /// 失败说明来源已被关闭/失效（如 Synology Photos 套件停用、Immich 不可达），
+  /// 此时清除该来源的缓存并清空列表、展示错误，避免继续显示带失效 URL 的占位图。
+  Future<void> _revalidateCachedSource(PhotoSource source) async {
+    final state = context.read<AppState>();
+    try {
+      await _fetch(state, source, 0, 1, limit: 1);
+    } catch (e) {
+      if (!mounted) return;
+      // 来源不可访问：清掉内存 + 持久化缓存，防止下次进入又命中失效数据。
+      final key = _cacheKey(source);
+      _cache.remove(key);
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove('photo_index_v2_$key');
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() {
+        _items.clear();
+        _seen.clear();
+        _error = e is DsmException ? e.message : '相册来源无法访问';
+        _loading = false;
+        _loadingMore = false;
+        _hasMore = false;
+      });
+    }
   }
 
   String _cacheKey(PhotoSource source) => switch (source.type) {
@@ -245,7 +294,7 @@ class _PhotosPageState extends State<PhotosPage> {
         _pending.add(item);
         _loading = false;
         _refreshing = false;
-        _flushTimer ??= Timer(const Duration(milliseconds: 250), () {
+        _flushTimer ??= Timer(const Duration(milliseconds: 400), () {
           _flushTimer = null;
           _flushPending();
         });
@@ -271,7 +320,8 @@ class _PhotosPageState extends State<PhotosPage> {
     );
   }
 
-  Future<List<PhotoItem>> _fetch(AppState state, PhotoSource source, int offset, int page) async {
+  Future<List<PhotoItem>> _fetch(AppState state, PhotoSource source, int offset, int page, {int? limit}) async {
+    final size = limit ?? _pageSize;
     final service = state.service;
     switch (source.type) {
       case PhotoSourceType.none:
@@ -279,14 +329,14 @@ class _PhotosPageState extends State<PhotosPage> {
       case PhotoSourceType.folder:
         if (service == null) throw const DsmException(-1, '未连接群晖设备');
         if (source.folderPath.isEmpty) throw const DsmException(-1, '还没有选择相册目录');
-        return service.folderPhotoPage(source.folderPath, offset: offset, limit: _pageSize);
+        return service.folderPhotoPage(source.folderPath, offset: offset, limit: size);
       case PhotoSourceType.synologyPhotos:
         if (service == null) throw const DsmException(-1, '未连接群晖设备');
-        return service.synologyPhotoItems(offset: offset, limit: _pageSize);
+        return service.synologyPhotoItems(offset: offset, limit: size);
       case PhotoSourceType.immich:
         if (source.immichUrl.isEmpty) throw const DsmException(-1, '请先填写 Immich 地址');
         final client = _immich ??= ImmichClient(url: source.immichUrl, apiKey: source.immichKey, trustSelfSigned: source.trustSelfSigned);
-        return client.search(page: page, size: _pageSize);
+        return client.search(page: page, size: size);
     }
   }
 
@@ -328,6 +378,58 @@ class _PhotosPageState extends State<PhotosPage> {
     await _load();
   }
 
+  /// 切换相册来源。若当前已有其它来源，弹窗提示无法同时使用两个来源，
+  /// 用户确认后自动清除旧来源并设置新来源（无需用户再手动清除一次）。
+  Future<bool> _switchSource(PhotoSource next) async {
+    final state = context.read<AppState>();
+    final current = state.photoSource;
+    if (needsSourceSwitchConfirm(current, next) && mounted) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: const Text('切换相册来源'),
+          content: SizedBox(
+            width: double.minPositive,
+            child: Text('无法同时使用两个相册来源。确认后将清除当前来源「${current.label}」并切换到新来源。'),
+          ),
+          actionsAlignment: MainAxisAlignment.center,
+          actions: [
+            SizedBox(
+              width: 110,
+              child: OutlinedButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+            ),
+            const SizedBox(width: 12),
+            SizedBox(
+              width: 110,
+              child: FilledButton(
+                style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(40), padding: EdgeInsets.zero),
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('确认切换'),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return false;
+    }
+    // 切来源前必须彻底停掉旧来源的异步数据：
+    // folder 源的扫描是 Stream，若只 dispose Immich 而不取消订阅，
+    // 旧流的 data 回调仍会命中 generation == _folderGen，继续往 _items
+    // 灌照片，表现为「已显示读取失败但顶部照片数仍持续增长」。
+    _folderGen++;
+    await _folderSub?.cancel();
+    _folderSub = null;
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    _pending.clear();
+    _seen.clear();
+    _immich?.dispose();
+    _immich = null;
+    await state.setPhotoSource(next);
+    if (mounted) await _load(reset: true);
+    return true;
+  }
+
   Future<void> _changeSource() async {
     final state = context.read<AppState>();
     await showAppSheet(
@@ -342,42 +444,32 @@ class _PhotosPageState extends State<PhotosPage> {
           subtitle: state.photoSource.type == PhotoSourceType.folder ? '当前：${state.photoSource.folderPath}' : '从共享文件夹读取图片',
           onTap: () async {
             Navigator.pop(context);
-            final current = context.read<AppState>().photoSource;
-            final startPath = current.type == PhotoSourceType.folder && current.folderPath.isNotEmpty ? current.folderPath : '/';
-            final path = await Navigator.of(context).push<String>(appRoute(FolderPickerPage(initialPath: startPath)));
+            final startPath = state.photoSource.type == PhotoSourceType.folder && state.photoSource.folderPath.isNotEmpty ? state.photoSource.folderPath : '/';
+            final path = await Navigator.of(context).push<String>(appRoute(FolderPickerPage(initialPath: startPath, title: '选择相册目录')));
             if (path == null || !mounted) return;
-            await state.setPhotoSource(PhotoSource(type: PhotoSourceType.folder, folderPath: path));
-            _immich?.dispose();
-            _immich = null;
-            await _load(reset: true);
+            await _switchSource(PhotoSource(type: PhotoSourceType.folder, folderPath: path));
           },
         ),
         _sourceOption(
-          icon: Icons.photo_library_rounded,
+          iconAsset: 'assets/icons/synology_photos.png',
           colors: const [Color(0xFFB79BFF), Color(0xFF8A6BFF)],
           title: 'Synology Photos',
           subtitle: state.photoSource.type == PhotoSourceType.synologyPhotos ? '当前使用中' : '读取群晖 Photos 时间线',
           onTap: () async {
             Navigator.pop(context);
-            await state.setPhotoSource(const PhotoSource(type: PhotoSourceType.synologyPhotos));
-            _immich?.dispose();
-            _immich = null;
-            await _load(reset: true);
+            await _switchSource(const PhotoSource(type: PhotoSourceType.synologyPhotos));
           },
         ),
         _sourceOption(
-          icon: Icons.cloud_rounded,
+          iconAsset: 'assets/icons/immich.png',
           colors: const [Color(0xFF5BD8A5), Color(0xFF1FB980)],
           title: 'Immich',
           subtitle: state.photoSource.type == PhotoSourceType.immich ? '当前：${state.photoSource.immichUrl}' : '填写地址与 API Key',
           onTap: () async {
             Navigator.pop(context);
-            final source = await showDialog<PhotoSource>(context: context, builder: (_) => _ImmichDialog(initial: state.photoSource));
+            final source = await openImmichLinkDialog(context, state.photoSource);
             if (source == null || !mounted) return;
-            await state.setPhotoSource(source);
-            _immich?.dispose();
-            _immich = null;
-            await _load(reset: true);
+            await _switchSource(source);
           },
         ),
         if (state.photoSource.configured)
@@ -396,12 +488,17 @@ class _PhotosPageState extends State<PhotosPage> {
   }
 
   Widget _sourceOption({
-    required IconData icon,
+    IconData? icon,
+    String? iconAsset,
     required List<Color> colors,
     required String title,
     required String subtitle,
     required VoidCallback onTap,
   }) {
+    // 注意：本方法也会在弹窗回调里被调用（非 build 阶段），
+    // 因此只能用 read，不能用 watch，否则会抛 "Tried to listen to a value ... outside of the widget tree"。
+    final appState = context.read<AppState>();
+    final effectiveColors = appState.unifyAccent ? [appState.accentColor, appState.accentColor.withValues(alpha: 0.78)] : colors;
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: SoftCard(
@@ -410,16 +507,23 @@ class _PhotosPageState extends State<PhotosPage> {
         onTap: onTap,
         child: Row(
           children: [
-            Container(
-              width: 44,
-              height: 44,
-              decoration: BoxDecoration(
-                gradient: LinearGradient(colors: colors),
-                borderRadius: BorderRadius.circular(14),
-                boxShadow: [BoxShadow(color: colors.last.withValues(alpha: 0.25), blurRadius: 12, offset: const Offset(0, 5))],
-              ),
-              child: Icon(icon, size: 22, color: Colors.white),
-            ),
+            // 有官方图标用的来源：放大图标 + 透明背景；其余用渐变图标块。
+            iconAsset != null
+                ? SizedBox(
+                    width: 44,
+                    height: 44,
+                    child: Center(child: Image.asset(iconAsset, width: 38, height: 38, fit: BoxFit.contain)),
+                  )
+                : Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(colors: effectiveColors),
+                      borderRadius: BorderRadius.circular(14),
+                      boxShadow: [BoxShadow(color: effectiveColors.last.withValues(alpha: 0.25), blurRadius: 12, offset: const Offset(0, 5))],
+                    ),
+                    child: Icon(icon ?? Icons.image_rounded, size: 22, color: Colors.white),
+                  ),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
@@ -510,32 +614,29 @@ class _PhotosPageState extends State<PhotosPage> {
           onTap: () async {
             final current = context.read<AppState>().photoSource;
             final startPath = current.type == PhotoSourceType.folder && current.folderPath.isNotEmpty ? current.folderPath : '/';
-            final path = await Navigator.of(context).push<String>(appRoute(FolderPickerPage(initialPath: startPath)));
+            final path = await Navigator.of(context).push<String>(appRoute(FolderPickerPage(initialPath: startPath, title: '选择相册目录')));
             if (path == null || !mounted) return;
-            await context.read<AppState>().setPhotoSource(PhotoSource(type: PhotoSourceType.folder, folderPath: path));
-            await _load(reset: true);
+            await _switchSource(PhotoSource(type: PhotoSourceType.folder, folderPath: path));
           },
         ),
         _sourceOption(
-          icon: Icons.photo_library_rounded,
+          iconAsset: 'assets/icons/synology_photos.png',
           colors: const [Color(0xFFB79BFF), Color(0xFF8A6BFF)],
           title: 'Synology Photos',
           subtitle: '群晖 Photos 的时间线、相册与缩略图',
           onTap: () async {
-            await context.read<AppState>().setPhotoSource(const PhotoSource(type: PhotoSourceType.synologyPhotos));
-            await _load(reset: true);
+            await _switchSource(const PhotoSource(type: PhotoSourceType.synologyPhotos));
           },
         ),
         _sourceOption(
-          icon: Icons.cloud_rounded,
+          iconAsset: 'assets/icons/immich.png',
           colors: const [Color(0xFF5BD8A5), Color(0xFF1FB980)],
           title: '接入 Immich',
           subtitle: '填写 Immich 地址与 API Key',
           onTap: () async {
-            final source = await showDialog<PhotoSource>(context: context, builder: (_) => _ImmichDialog(initial: context.read<AppState>().photoSource));
+            final source = await openImmichLinkDialog(context, context.read<AppState>().photoSource);
             if (source == null || !mounted) return;
-            await context.read<AppState>().setPhotoSource(source);
-            await _load(reset: true);
+            await _switchSource(source);
           },
         ),
         const SizedBox(height: 8),
@@ -657,6 +758,8 @@ class _PhotoTile extends StatelessWidget {
         item.thumbUrl,
         headers: item.headers,
         fit: BoxFit.cover,
+        // 网格里每格约 120 逻辑像素；按 3x 屏取 360，避免按原图分辨率解码占用内存。
+        cacheWidth: 360,
         loadingBuilder: (context, child, progress) {
           if (progress == null) return child;
           return Center(
@@ -671,7 +774,7 @@ class _PhotoTile extends StatelessWidget {
       );
     }
     return GestureDetector(
-      onTap: () => Navigator.of(context).push(appRoute(_PhotoViewerPage(items: items, initialIndex: items.indexOf(item)))),
+      onTap: () => Navigator.of(context).push(appRoute(PhotoViewerPage(items: items, initialIndex: items.indexOf(item), sourceType: context.read<AppState>().photoSource.type))),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(12),
         child: Stack(
@@ -682,16 +785,25 @@ class _PhotoTile extends StatelessWidget {
     );
   }
 }
-class _PhotoViewerPage extends StatefulWidget {
+/// 通用图片查看页。相册与文件管理共用，支持左右滑动、分享/生成链接/保存图片。
+class PhotoViewerPage extends StatefulWidget {
   final List<PhotoItem> items;
   final int initialIndex;
-  const _PhotoViewerPage({required this.items, required this.initialIndex});
+  /// 来源类型：文件夹来源时「生成链接」走 DSM 共享链接；其它来源走各自 API。
+  final PhotoSourceType sourceType;
+
+  const PhotoViewerPage({
+    super.key,
+    required this.items,
+    required this.initialIndex,
+    this.sourceType = PhotoSourceType.folder,
+  });
 
   @override
-  State<_PhotoViewerPage> createState() => _PhotoViewerPageState();
+  State<PhotoViewerPage> createState() => _PhotoViewerPageState();
 }
 
-class _PhotoViewerPageState extends State<_PhotoViewerPage> {
+class _PhotoViewerPageState extends State<PhotoViewerPage> {
   Map<String, dynamic>? _fileInfo;
   bool _chrome = true;
   String? _busyAction;
@@ -807,16 +919,21 @@ class _PhotoViewerPageState extends State<_PhotoViewerPage> {
     );
   }
 
-  Future<void> _share() async {
+  /// 生成链接：DSM 文件夹走共享链接，Immich 走其分享 API；
+  /// Synology Photos 先还原成文件路径再走 DSM 共享链接。
+  /// 生成的链接统一记入本地台账，方便在「共享链接」页按来源查看与管理。
+  Future<void> _createLink() async {
     if (_busyAction != null) return;
     final state = context.read<AppState>();
     final source = state.photoSource;
-    if (source.type == PhotoSourceType.folder && item.path.isNotEmpty) {
+    final type = widget.sourceType;
+    if (type == PhotoSourceType.folder && item.path.isNotEmpty) {
       final service = state.service;
       if (service == null) return;
       final options = await showShareOptions(context, fileName: item.name);
-      if (options == null) return;
+      if (options == null || !mounted) return;
       final expireDate = options.days <= 0 ? null : DateTime.now().add(Duration(days: options.days));
+      setState(() => _busyAction = 'link');
       try {
         final link = await service.createSharingLink(
           item.path,
@@ -824,27 +941,130 @@ class _PhotoViewerPageState extends State<_PhotoViewerPage> {
           expireDate: expireDate,
           expireTimes: options.times,
         );
+        await SharedLinkStore.upsert(SharedLink(
+          id: link.id.isNotEmpty ? link.id : link.url,
+          url: link.url,
+          expireDate: link.expireDate,
+          owner: item.name,
+          source: ShareSource.dsmFile,
+          title: item.name,
+          fileExt: SharedLink.extFrom(item.name),
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+          filePath: item.path,
+        ));
         if (mounted) _showLink(link.url);
       } on DsmException catch (e) {
-        if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+        if (mounted) showErrorToast(context, e.message);
+      } finally {
+        if (mounted) setState(() => _busyAction = null);
       }
       return;
     }
-    if (source.type == PhotoSourceType.immich) {
+    if (type == PhotoSourceType.immich) {
+      final options = await showShareOptions(context, fileName: item.name);
+      if (options == null || !mounted) return;
       final client = ImmichClient(url: source.immichUrl, apiKey: source.immichKey, trustSelfSigned: source.trustSelfSigned);
+      setState(() => _busyAction = 'link');
       try {
-        final url = await client.createShareLink(item.id);
-        if (mounted) _showLink(url);
+        // Immich 支持密码、有效期与自定义 slug：自动生成易读短链接。
+        final expiresAt = options.days <= 0
+            ? null
+            : DateTime.now().add(Duration(days: options.days)).toUtc().toIso8601String();
+        final slug = ImmichClient.buildSlug(item.name, item.takenAt ?? item.createdAt);
+        final link = await client.createShareLink(
+          item.id,
+          slug: slug,
+          password: options.password,
+          expiresAt: expiresAt,
+          description: item.name,
+        );
+        await SharedLinkStore.upsert(SharedLink(
+          id: link.id.isNotEmpty ? link.id : link.url,
+          url: link.url,
+          expireDate: link.expiresAt,
+          owner: item.name,
+          source: ShareSource.immich,
+          title: item.name,
+          immichUrl: source.immichUrl,
+          immichKey: source.immichKey,
+          trustSelfSigned: source.trustSelfSigned,
+          fileExt: SharedLink.extFrom(item.name),
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+          immichAssetId: item.id,
+        ));
+        if (mounted) _showLink(link.url);
+      } catch (e) {
+        if (mounted) showToast(context, '生成链接失败：$e', icon: Icons.error_outline_rounded);
+      } finally {
         client.dispose();
-        return;
-      } catch (_) {
-        client.dispose();
+        if (mounted) setState(() => _busyAction = null);
       }
+      return;
     }
-    await _shareFile();
+    // Synology Photos 没有单张图片的公开分享接口：
+    // 先把它还原成真实的文件路径，再走文件管理里那套共享链接逻辑。
+    // 查找需要在 NAS 目录树里按文件名遍历，可能耗时 1 分钟以上，
+    // 因此先弹出说明并让用户确认，取消则不启动任何操作。
+    if (type == PhotoSourceType.synologyPhotos) {
+      final service = state.service;
+      if (service == null) return;
+      final confirmed = await showConfirm(
+        context,
+        title: '生成分享链接',
+        message: 'Synology Photos 需先在 NAS 文件目录中查找这张照片，再生成分享链接。首次查找可能需要 1 分钟以上，请耐心等待；查找期间请勿关闭此页面。',
+        confirmText: '开始生成',
+      );
+      if (!confirmed || !mounted) return;
+      setState(() => _busyAction = 'link');
+      String? path;
+      try {
+        path = await service.resolvePhotoPath(item.name);
+      } on DsmException catch (e) {
+        if (mounted) showErrorToast(context, e.message);
+      } finally {
+        if (mounted && path == null) setState(() => _busyAction = null);
+      }
+      if (!mounted) return;
+      if (path == null) {
+        showToast(context, '未能在 /home/Photos 或 /photo 中找到这张照片，无法生成链接', icon: Icons.info_outline_rounded);
+        return;
+      }
+      final options = await showShareOptions(context, fileName: item.name);
+      if (options == null || !mounted) {
+        if (mounted) setState(() => _busyAction = null);
+        return;
+      }
+      final expireDate = options.days <= 0 ? null : DateTime.now().add(Duration(days: options.days));
+      try {
+        final link = await service.createSharingLink(
+          path,
+          password: options.password,
+          expireDate: expireDate,
+          expireTimes: options.times,
+        );
+        await SharedLinkStore.upsert(SharedLink(
+          id: link.id.isNotEmpty ? link.id : link.url,
+          url: link.url,
+          expireDate: link.expireDate,
+          owner: item.name,
+          source: ShareSource.synologyPhotos,
+          title: item.name,
+          fileExt: SharedLink.extFrom(item.name),
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+          filePath: path,
+        ));
+        if (mounted) _showLink(link.url);
+      } on DsmException catch (e) {
+        if (mounted) showErrorToast(context, e.message);
+      } finally {
+        if (mounted) setState(() => _busyAction = null);
+      }
+      return;
+    }
   }
 
-  Future<void> _shareFile() async {
+  /// 系统分享：下载图片后交给安卓分享面板（微信/QQ 等）。
+  Future<void> _share() async {
     if (_url.isEmpty) {
       showToast(context, '没有可分享的图片地址', icon: Icons.info_outline_rounded);
       return;
@@ -859,7 +1079,7 @@ class _PhotoViewerPageState extends State<_PhotoViewerPage> {
       final file = File('${dir.path}/${item.name.isEmpty ? 'photo.jpg' : item.name}');
       await file.writeAsBytes(response.bodyBytes);
       if (!mounted) return;
-      await Share.shareXFiles([XFile(file.path)], text: item.name);
+      await SharePlus.instance.share(ShareParams(files: [XFile(file.path)], text: item.name));
     } catch (e) {
       if (mounted) showToast(context, '分享失败：$e', icon: Icons.error_outline_rounded);
     } finally {
@@ -990,10 +1210,10 @@ class _PhotoViewerPageState extends State<_PhotoViewerPage> {
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(20, 10, 20, 10),
                   child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                     children: [
                       _bottomAction(Icons.share_rounded, '分享', _share, busy: _busyAction == 'share'),
-                      const SizedBox(width: 84),
+                      _bottomAction(Icons.link_rounded, '生成链接', _createLink, busy: _busyAction == 'link'),
                       _bottomAction(Icons.download_rounded, '保存图片', _saveImage, busy: _busyAction == 'save'),
                     ],
                   ),
@@ -1035,112 +1255,47 @@ class _PhotoViewerPageState extends State<_PhotoViewerPage> {
     );
   }
 }
-class _ImmichDialog extends StatefulWidget {
-  final PhotoSource initial;
-  const _ImmichDialog({required this.initial});
-
-  @override
-  State<_ImmichDialog> createState() => _ImmichDialogState();
-}
-
-class _ImmichDialogState extends State<_ImmichDialog> {
-  late final TextEditingController _url = TextEditingController(text: widget.initial.immichUrl);
-  late final TextEditingController _key = TextEditingController(text: widget.initial.immichKey);
-  bool _testing = false;
-  String? _error;
-
-  @override
-  void dispose() {
-    _url.dispose();
-    _key.dispose();
-    super.dispose();
-  }
-
-  Future<void> _test() async {
-    final url = _url.text.trim();
-    final key = _key.text.trim();
-    if (url.isEmpty) {
-      setState(() => _error = '请填写 Immich 地址');
-      return;
-    }
-    setState(() {
-      _testing = true;
-      _error = null;
-    });
-    final client = ImmichClient(url: url, apiKey: key);
-    try {
-      await client.testConnection();
-      if (!mounted) return;
-      setState(() => _error = null);
-      showToast(context, 'Immich 连接成功');
-    } on DsmException catch (e) {
-      if (mounted) setState(() => _error = e.message);
-    } catch (e) {
-      if (mounted) setState(() => _error = '$e');
-    } finally {
-      client.dispose();
-      if (mounted) setState(() => _testing = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.colors;
-    return AlertDialog(
-      title: const Text('连接 Immich'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          TextField(
-            controller: _url,
-            decoration: const InputDecoration(hintText: 'http://192.168.1.10:2283'),
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _key,
-            obscureText: true,
-            decoration: const InputDecoration(hintText: 'Immich API Key'),
-          ),
-          if (_error != null) ...[
-            const SizedBox(height: 10),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Text(_error!, style: context.texts.labelSmall?.copyWith(color: c.danger)),
-            ),
-          ],
-          const SizedBox(height: 6),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Text(
-              'API Key 需要资产读取权限（asset.read / asset.view）。',
-              style: context.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5),
-            ),
-          ),
-        ],
-      ),
-      actions: [
-        TextButton(onPressed: _testing ? null : _test, child: Text(_testing ? '测试中…' : '测试连接')),
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
-        TextButton(
-          onPressed: () {
-            final source = PhotoSource(
-              type: PhotoSourceType.immich,
-              immichUrl: _url.text.trim(),
-              immichKey: _key.text.trim(),
-              trustSelfSigned: true,
-            );
-            Navigator.pop(context, source);
-          },
-          child: const Text('保存'),
-        ),
-      ],
-    );
-  }
-}
-
 class _PhotoCache {
   final List<PhotoItem> items;
   final bool hasMore;
   final DateTime savedAt;
   const _PhotoCache(this.items, this.hasMore, this.savedAt);
+}
+/// 打开统一的「接入服务器」弹窗，返回可直接使用的 Immich 相册来源。
+/// UI 复用 [ServerLinkDialog]：这里只负责 Immich 的连接校验与数据组装。
+Future<PhotoSource?> openImmichLinkDialog(BuildContext context, PhotoSource current) async {
+  final result = await showDialog<ServerLinkResult>(
+    context: context,
+    builder: (_) => ServerLinkDialog(
+      title: '连接 Immich',
+      urlHint: 'http://192.168.1.10:2283',
+      keyHint: 'Immich API Key',
+      helpText: 'API Key 需要资产读取权限（asset.read / asset.view）。',
+      emptyUrlMessage: '请填写 Immich 地址',
+      successMessage: 'Immich 连接成功',
+      initialUrl: current.immichUrl,
+      initialKey: current.immichKey,
+      initialTrust: current.trustSelfSigned,
+      onTest: (url, key, trust) async {
+        final client = ImmichClient(url: url, apiKey: key, trustSelfSigned: trust);
+        try {
+          await client.testConnection();
+          return null;
+        } on DsmException catch (e) {
+          return e.message;
+        } catch (e) {
+          return '$e';
+        } finally {
+          client.dispose();
+        }
+      },
+    ),
+  );
+  if (result == null) return null;
+  return current.copyWith(
+    type: PhotoSourceType.immich,
+    immichUrl: result.url,
+    immichKey: result.key,
+    trustSelfSigned: result.trustSelfSigned,
+  );
 }
