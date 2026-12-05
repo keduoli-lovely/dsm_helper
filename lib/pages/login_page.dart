@@ -11,6 +11,9 @@ import '../widgets/feedback.dart';
 import '../widgets/surfaces.dart';
 import '../widgets/ui_kit.dart';
 
+/// 需要展示两步验证输入区时，高级设置应收起，避免登录按钮被挤出屏幕。
+bool shouldCollapseAdvanced({required bool needOtp, required bool advanced}) => needOtp && advanced;
+
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
 
@@ -32,6 +35,7 @@ class _LoginPageState extends State<LoginPage> {
   bool _obscure = true;
   bool _advanced = false;
   bool _showOtp = false;
+  bool _trustDevice = false;
   bool _loading = false;
   String? _error;
   final _formKey = GlobalKey<FormState>();
@@ -39,7 +43,9 @@ class _LoginPageState extends State<LoginPage> {
   @override
   void initState() {
     super.initState();
-    final saved = context.read<AppState>().server;
+    final state = context.read<AppState>();
+    // 退出登录后 server 会被清空，回退到最近保存的设备以预填地址/账号/密码。
+    final saved = state.server ?? (state.servers.isNotEmpty ? state.servers.first : null);
     _host = TextEditingController(text: saved?.host ?? '');
     _port = TextEditingController(text: saved?.port ?? '5000');
     _account = TextEditingController(text: saved?.account ?? '');
@@ -48,7 +54,9 @@ class _LoginPageState extends State<LoginPage> {
     _https = saved?.https ?? false;
     _trustSelfSigned = saved?.trustSelfSigned ?? true;
     _autoLogin = saved?.autoLogin ?? true;
-    _showOtp = (context.read<AppState>().bootError ?? '').contains('两步验证');
+    _savePassword = saved?.rememberPassword ?? true;
+    _trustDevice = saved?.trustDevice ?? false;
+    _showOtp = state.needOtp || (state.bootError ?? '').contains('两步验证');
   }
 
   @override
@@ -61,15 +69,17 @@ class _LoginPageState extends State<LoginPage> {
     super.dispose();
   }
 
+  /// 点击已保存设备时填充连接信息、账号密码与 HTTPS（HTTPS 与端口强相关，必须跟随设备）。
+  /// 自动登录 / 记住密码 / 后续无需验证 是用户当前的选择，不应被覆盖。
   void _fill(DsmServer server) {
     setState(() {
       _host.text = server.host;
       _port.text = server.port;
       _account.text = server.account;
       _password.text = server.password ?? '';
+      // HTTPS 与端口绑定：5001 端口必须用 HTTPS，否则连不上。
       _https = server.https;
       _trustSelfSigned = server.trustSelfSigned;
-      _autoLogin = server.autoLogin;
       _error = null;
       _showOtp = false;
     });
@@ -114,31 +124,48 @@ class _LoginPageState extends State<LoginPage> {
       _error = null;
     });
 
+    final account = _account.text.trim();
+    final state = context.read<AppState>();
+    DsmServer? previous;
+    for (final s in state.servers) {
+      if ('${s.host}:${s.port}:${s.account}' == '$host:$port:$account') {
+        previous = s;
+        break;
+      }
+    }
     final server = DsmServer(
       host: host,
       port: port,
       https: https,
       trustSelfSigned: _trustSelfSigned,
-      account: _account.text.trim(),
+      account: account,
       password: _savePassword ? _password.text : null,
       autoLogin: _autoLogin,
       rememberPassword: _savePassword,
+      trustDevice: _trustDevice,
+      // 只有信任设备时才携带旧 did；输入动态码时会自动重建信任。
+      deviceId: _trustDevice ? previous?.deviceId : null,
     );
 
     try {
-      await context.read<AppState>().signIn(
-            server,
-            password: _password.text,
-            otp: _otp.text.trim(),
-            savePassword: _savePassword,
-          );
+      await state.signIn(
+        server,
+        password: _password.text,
+        otp: _otp.text.trim(),
+        rememberDevice: _trustDevice,
+        savePassword: _savePassword,
+      );
       if (!mounted) return;
       showToast(context, '已连接 $host');
     } on DsmException catch (e) {
       if (!mounted) return;
       setState(() {
         _error = e.message;
-        if (e.needOtp) _showOtp = true;
+        if (e.needOtp) {
+          _showOtp = true;
+          // 动态码与「后续无需验证」会占用额外高度，折叠高级设置以免登录按钮被挤出屏幕。
+          if (shouldCollapseAdvanced(needOtp: e.needOtp, advanced: _advanced)) _advanced = false;
+        }
       });
     } catch (e) {
       if (!mounted) return;
@@ -233,6 +260,27 @@ class _LoginPageState extends State<LoginPage> {
                         ),
                       ),
                       if (_showOtp) ...[
+                        const SizedBox(height: 10),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          decoration: BoxDecoration(
+                            color: c.primary.withValues(alpha: 0.08),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(Icons.verified_user_outlined, size: 17, color: c.primary),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  '该账号已开启两步验证，请输入验证器中的 6 位动态码',
+                                  style: context.texts.bodySmall?.copyWith(color: c.textSecondary, height: 1.4),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                         _Divider(),
                         _FieldRow(
                           icon: Icons.shield_outlined,
@@ -243,6 +291,13 @@ class _LoginPageState extends State<LoginPage> {
                           textInputAction: TextInputAction.done,
                           onSubmitted: (_) => _submit(),
                         ),
+                        _Divider(),
+                        _SwitchRow(
+                          label: '后续无需验证',
+                          subtitle: '信任此设备，下次登录不再要求动态码',
+                          value: _trustDevice,
+                          onChanged: (v) => setState(() => _trustDevice = v),
+                        ),
                       ],
                       _Divider(),
                       _AdvancedOptions(
@@ -251,11 +306,14 @@ class _LoginPageState extends State<LoginPage> {
                         trustSelfSigned: _trustSelfSigned,
                         autoLogin: _autoLogin,
                         savePassword: _savePassword,
+                        trustDevice: _trustDevice,
+                        showTrustDevice: !_showOtp,
                         onToggle: () => setState(() => _advanced = !_advanced),
                         onHttps: (v) => setState(() => _https = v),
                         onTrust: (v) => setState(() => _trustSelfSigned = v),
                         onAutoLogin: (v) => setState(() => _autoLogin = v),
                         onSavePassword: (v) => setState(() => _savePassword = v),
+                        onTrustDevice: (v) => setState(() => _trustDevice = v),
                       ),
                     ],
                   ),
@@ -296,7 +354,7 @@ class _LoginPageState extends State<LoginPage> {
                             children: [
                               const Icon(Icons.login_rounded, size: 19),
                               const SizedBox(width: 8),
-                              Text('登录设备', style: context.texts.titleSmall?.copyWith(color: Colors.white)),
+                              Text(_showOtp ? '验证并登录' : '登录设备', style: context.texts.titleSmall?.copyWith(color: Colors.white)),
                             ],
                           ),
                   ),
@@ -482,11 +540,14 @@ class _AdvancedOptions extends StatelessWidget {
   final bool trustSelfSigned;
   final bool autoLogin;
   final bool savePassword;
+  final bool trustDevice;
+  final bool showTrustDevice;
   final VoidCallback onToggle;
   final ValueChanged<bool> onHttps;
   final ValueChanged<bool> onTrust;
   final ValueChanged<bool> onAutoLogin;
   final ValueChanged<bool> onSavePassword;
+  final ValueChanged<bool> onTrustDevice;
 
   const _AdvancedOptions({
     required this.expanded,
@@ -494,11 +555,14 @@ class _AdvancedOptions extends StatelessWidget {
     required this.trustSelfSigned,
     required this.autoLogin,
     required this.savePassword,
+    required this.trustDevice,
+    required this.showTrustDevice,
     required this.onToggle,
     required this.onHttps,
     required this.onTrust,
     required this.onAutoLogin,
     required this.onSavePassword,
+    required this.onTrustDevice,
   });
 
   @override
@@ -535,6 +599,8 @@ class _AdvancedOptions extends StatelessWidget {
               if (https) _SwitchRow(label: '忽略证书校验', subtitle: '适用于群晖默认自签名证书', value: trustSelfSigned, onChanged: onTrust),
               _SwitchRow(label: '自动登录', subtitle: '打开 App 时自动连接这台设备', value: autoLogin, onChanged: onAutoLogin),
               _SwitchRow(label: '记住密码', subtitle: '密码仅保存在本机', value: savePassword, onChanged: onSavePassword),
+              if (showTrustDevice)
+                _SwitchRow(label: '后续无需验证', subtitle: '信任此设备，下次登录不再要求动态码', value: trustDevice, onChanged: onTrustDevice),
             ],
           ),
         ),
