@@ -82,7 +82,7 @@ class _UsersPageState extends State<UsersPage> {
               if (mounted) showToast(context, '已更新 ${user.name}');
               await _load();
             } on DsmException catch (e) {
-              if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+              if (mounted) showErrorToast(context, e.message);
             }
           },
           child: const Text('保存修改'),

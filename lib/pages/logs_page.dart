@@ -105,7 +105,7 @@ class _LogsPageState extends State<LogsPage> {
       if (mounted) showToast(context, '日志已清除');
       await _load();
     } on DsmException catch (e) {
-      if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+      if (mounted) showErrorToast(context, e.message);
     }
   }
 

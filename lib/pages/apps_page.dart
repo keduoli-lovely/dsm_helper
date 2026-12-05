@@ -98,7 +98,7 @@ class _AppsPageState extends State<AppsPage> {
     String? lastError;
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
-        loaded = await service.catalogPackages();
+        loaded = await service.catalogPackages(includeCommunity: state.catalogIncludeCommunity);
         break;
       } on DsmException catch (e) {
         lastError = e.message;
@@ -138,6 +138,180 @@ class _AppsPageState extends State<AppsPage> {
     }
     return message;
   }
+  /// 套件来源管理：展示、新增、编辑、删除自定义套件源。
+  void _showSourceSettings() {
+    // 注意：这里是点击回调（非 build 阶段），必须用 read / Consumer，
+    // 直接用 context.watch 会抛 “Tried to listen ... outside of the widget tree”。
+    showAppSheet(
+      context,
+      title: '套件来源',
+      subtitle: '管理自定义套件源（DSM 内置源始终启用）',
+      children: [
+        Consumer<AppState>(
+          builder: (ctx, state, _) {
+            final c = ctx.colors;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SoftCard(
+                  shadow: false,
+                  color: c.surfaceAlt,
+                  child: const InfoRow(label: 'DSM 官方源', value: 'SYNO.Core.Package.Server（内置）'),
+                ),
+                const SizedBox(height: 10),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: Text('加载社区套件源', style: ctx.texts.titleSmall),
+                  subtitle: Text('合并第三方套件目录；关闭后只显示官方套件',
+                      style: ctx.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5)),
+                  value: state.catalogIncludeCommunity,
+                  onChanged: (v) async {
+                    await ctx.read<AppState>().setCatalogCommunity(v);
+                    if (!mounted) return;
+                    await _loadCatalog();
+                  },
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text('自定义套件源', style: ctx.texts.titleSmall),
+                    TextButton.icon(
+                      onPressed: () => _editSource(null),
+                      icon: const Icon(Icons.add_rounded, size: 17),
+                      label: const Text('新增'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                if (state.packageSources.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    child: Text('还没有自定义套件源',
+                        textAlign: TextAlign.center,
+                        style: ctx.texts.labelSmall?.copyWith(color: c.textTertiary)),
+                  )
+                else
+                  for (final source in state.packageSources)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: SoftCard(
+                        shadow: false,
+                        onTap: () => _editSource(source),
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        child: Row(
+                          children: [
+                            Icon(Icons.link_rounded, size: 18, color: c.primary),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(source.name, style: ctx.texts.titleSmall),
+                                  Text(source.url,
+                                      style: ctx.texts.labelSmall?.copyWith(color: c.textTertiary),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis),
+                                ],
+                              ),
+                            ),
+                            Switch(
+                              value: source.enabled,
+                              onChanged: (v) => ctx.read<AppState>().updatePackageSource(
+                                PackageSource(id: source.id, name: source.name, url: source.url, enabled: v),
+                              ),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                              onPressed: () => ctx.read<AppState>().removePackageSource(source.id),
+                              color: c.danger,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+              ],
+            );
+          },
+        ),
+      ],
+    );
+  }
+
+  Future<void> _editSource(PackageSource? source) async {
+    final nameCtrl = TextEditingController(text: source?.name ?? '');
+    final urlCtrl = TextEditingController(text: source?.url ?? '');
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(source == null ? '新增套件源' : '编辑套件源', style: ctx.texts.titleMedium),
+        content: SizedBox(
+          width: 280,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(controller: nameCtrl, decoration: const InputDecoration(hintText: '名称')),
+              const SizedBox(height: 10),
+              TextField(controller: urlCtrl, decoration: const InputDecoration(hintText: '源地址，如 https://…/packages')),
+              const SizedBox(height: 16),
+              // 按钮放进内容区并等宽，避免对话框 actions 因主题最小尺寸而大小不一。
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(44)),
+                      onPressed: () => Navigator.pop(ctx, false),
+                      child: const Text('取消'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(44)),
+                      onPressed: () => Navigator.pop(ctx, true),
+                      child: const Text('保存'),
+                    ),
+                  ),
+                ],
+              ),
+              if (source != null) ...[
+                const SizedBox(height: 6),
+                TextButton(
+                  onPressed: () {
+                    ctx.read<AppState>().removePackageSource(source.id);
+                    Navigator.pop(ctx, false);
+                  },
+                  style: TextButton.styleFrom(foregroundColor: ctx.colors.danger),
+                  child: const Text('删除该来源'),
+                ),
+              ],
+            ],
+          ),
+        ),
+        contentPadding: const EdgeInsets.fromLTRB(22, 18, 22, 18),
+      ),
+    );
+    if (result != true) return;
+    if (!mounted) return;
+    final name = nameCtrl.text.trim();
+    final url = urlCtrl.text.trim();
+    if (name.isEmpty || url.isEmpty) return;
+    final state = context.read<AppState>();
+    final item = PackageSource(
+      id: source?.id ?? 'src-${DateTime.now().millisecondsSinceEpoch}',
+      name: name,
+      url: url,
+      enabled: source?.enabled ?? true,
+    );
+    if (source == null) {
+      await state.addPackageSource(item);
+    } else {
+      await state.updatePackageSource(item);
+    }
+  }
+
   Future<void> _refresh() async {
     if (_refreshing) return;
     setState(() => _refreshing = true);
@@ -175,7 +349,7 @@ class _AppsPageState extends State<AppsPage> {
       showToast(context, running ? '${pkg.displayName} 已启动' : '${pkg.displayName} 已停止');
       await _load(silent: true);
     } on DsmException catch (e) {
-      if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+      if (mounted) showErrorToast(context, e.message);
     } finally {
       if (mounted) setState(() => _busy.remove(pkg.id));
     }
@@ -205,6 +379,11 @@ class _AppsPageState extends State<AppsPage> {
                             _packages.isEmpty ? '管理已安装的套件' : '$running 个运行中 · 共 ${_packages.length} 个',
                             style: context.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 11.5),
                           ),
+                        ),
+                        IconButton(
+                          onPressed: _showSourceSettings,
+                          icon: Icon(Icons.tune_rounded, color: c.textSecondary, size: 21),
+                          tooltip: '套件来源',
                         ),
                         _refreshing
                             ? const SizedBox(width: 42, height: 42, child: Padding(padding: EdgeInsets.all(11), child: CircularProgressIndicator(strokeWidth: 2.2)))
@@ -529,7 +708,7 @@ class _AppsPageState extends State<AppsPage> {
       try {
         _volumes = await service.packageVolumes();
       } on DsmException catch (e) {
-        if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+        if (mounted) showErrorToast(context, e.message);
         return;
       }
     }
@@ -619,7 +798,7 @@ class _AppsPageState extends State<AppsPage> {
       await _load(silent: true);
       if (_library) await _loadCatalog();
     } on DsmException catch (e) {
-      if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+      if (mounted) showErrorToast(context, e.message);
     }
   }
   Map<String, String> get _catalogIconById => {for (final item in _catalog) if (item.iconUrl.isNotEmpty) item.id.toLowerCase(): item.iconUrl};
@@ -911,6 +1090,8 @@ class _PackageIconState extends State<_PackageIcon> {
         width: widget.size,
         height: widget.size,
         fit: BoxFit.cover,
+        // 按显示尺寸（逻辑像素）解码，避免图标原图远大于显示尺寸时浪费内存。
+        cacheWidth: (widget.size * MediaQuery.devicePixelRatioOf(context)).round().clamp(1, 1024),
         headers: isLocal ? widget.headers : const {},
         errorBuilder: (_, __, ___) {
           if (index < widget.urls.length - 1) {

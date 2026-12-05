@@ -288,7 +288,7 @@ class _DiskRow extends StatelessWidget {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
               decoration: BoxDecoration(color: c.surfaceAlt, borderRadius: BorderRadius.circular(8)),
-              child: Text('温度无法获取', style: context.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10)),
+              child: Text('null', style: context.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10)),
             ),
           const SizedBox(width: 8),
           Container(
