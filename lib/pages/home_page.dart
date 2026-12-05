@@ -19,6 +19,7 @@ import '../widgets/nav_bar.dart';
 import '../widgets/surfaces.dart';
 import '../widgets/ui_kit.dart';
 import '../widgets/user_avatar.dart';
+import '../video/video_page.dart';
 import 'docker_page.dart';
 import 'files_browser_page.dart';
 import 'logs_page.dart';
@@ -48,12 +49,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _busy = false;
   bool _editing = false;
   int _tick = 0;
+  final ScrollController _scroll = ScrollController();
+  bool _topCollapsed = false;
 
   @override
   void initState() {
     super.initState();
+    _scroll.addListener(_onScroll);
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+    _startPolling();
+  }
+
+  /// 启动状态轮询（每 5 秒刷新利用率，每 15 秒测一次延迟）。
+  void _startPolling() {
+    _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 5), (_) {
       _tick++;
       _refreshUtilization();
@@ -61,16 +71,33 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     });
   }
 
+  void _stopPolling() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  void _onScroll() {
+    final collapsed = _scroll.offset > 80;
+    if (collapsed != _topCollapsed && mounted) setState(() => _topCollapsed = collapsed);
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _timer?.cancel();
+    _stopPolling();
+    _scroll.dispose();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _load();
+    if (state == AppLifecycleState.resumed) {
+      _startPolling();
+      _load();
+    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden || state == AppLifecycleState.detached) {
+      // 退到后台时停止轮询，避免无意义的网络请求与耗电。
+      _stopPolling();
+    }
   }
 
   Future<void> _refreshUtilization() async {
@@ -89,7 +116,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       await state.refreshHome();
       await _loadExtras(state);
     } on DsmException catch (e) {
-      if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+      if (mounted) showErrorToast(context, e.message);
     } catch (_) {
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -198,36 +225,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (mounted) setState(() {});
   }
 
-  Future<void> _addWidget(HomeWidgetType type) async {
-    Navigator.pop(context);
-    await context.read<AppState>().toggleHomeWidget(type, true);
-    await _load();
-  }
-
-  void _openAddWidgets() {
-    final state = context.read<AppState>();
-    final available = HomeWidgetType.values.where((t) => !state.homeWidgets.contains(t)).toList();
-    showAppSheet(
-      context,
-      title: '添加首页组件',
-      subtitle: available.isEmpty ? '所有组件都已经在首页了' : '选择要显示在首页的卡片',
-      children: [
-        for (final type in available)
-          SheetAction(
-            icon: _meta(type).icon,
-            iconColor: _meta(type).color,
-            label: _meta(type).label,
-            subtitle: _meta(type).description,
-            onTap: () => _addWidget(type),
-          ),
-        if (available.isEmpty)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            child: Text('你已经添加了全部组件。', style: context.texts.bodySmall?.copyWith(color: context.colors.textTertiary)),
-          ),
-      ],
-    );
-  }
+  void _openAddWidgets() => showAddWidgetSheet(context);
 
   @override
   Widget build(BuildContext context) {
@@ -239,68 +237,83 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return Scaffold(
       backgroundColor: Colors.transparent,
       body: PageScaffold(
-        child: RefreshIndicator(
-          onRefresh: _load,
-          edgeOffset: 8,
-          color: c.primary,
-          child: ListView(
-            physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
-            padding: const EdgeInsets.fromLTRB(20, 6, 20, 132),
-            children: [
-              Entrance(
-                index: 0,
-                child: _TopBar(
-                  editing: _editing,
-                  onAvatar: () => widget.onOpenTab(4),
-                  onSearch: () => _showSearchHint(context),
-                  onTransfers: () => widget.onOpenTab(2),
-                  onBell: () => _showNotice(context),
-                  onEdit: () => setState(() => _editing = !_editing),
-                ),
-              ),
-              const SizedBox(height: 20),
-              Entrance(index: 1, child: _DeviceHeader(state: state)),
-              const SizedBox(height: 24),
-              if (!_editing) Entrance(index: 2, child: _QuickGrid(onOpenTab: widget.onOpenTab)),
-              if (!_editing) const SizedBox(height: 20),
-              for (var i = 0; i < state.homeWidgets.length; i++)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 16),
-                  child: Entrance(
-                    index: 3 + i,
-                    child: _buildWidget(state, state.homeWidgets[i], storage, util),
-                  ),
-                ),
-              if (_editing)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4, bottom: 10),
-                  child: OutlinedButton.icon(
-                    onPressed: _openAddWidgets,
-                    icon: const Icon(Icons.add_rounded, size: 20),
-                    label: const Text('添加组件'),
-                    style: OutlinedButton.styleFrom(
-                      minimumSize: const Size.fromHeight(52),
-                      side: BorderSide(color: c.primary.withValues(alpha: 0.35)),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        child: Stack(
+          children: [
+            RefreshIndicator(
+              onRefresh: _load,
+              edgeOffset: 8,
+              color: c.primary,
+              child: ListView(
+                controller: _scroll,
+                physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
+                padding: EdgeInsets.fromLTRB(20, 68, 20, _editing ? 104 : 132),
+                children: [
+                  Entrance(index: 1, child: _DeviceHeader(state: state)),
+                  const SizedBox(height: 24),
+                  Entrance(index: 2, child: _QuickGrid(onOpenTab: widget.onOpenTab, editing: _editing)),
+                  const SizedBox(height: 20),
+                  for (var i = 0; i < state.homeWidgets.length; i++)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 16),
+                      child: Entrance(
+                        index: 3 + i,
+                        child: _buildWidget(state, state.homeWidgets[i], storage, util),
+                      ),
+                    ),
+                  if (state.homeWidgets.isEmpty)
+                    EmptyHint(
+                      icon: Icons.dashboard_customize_rounded,
+                      title: '首页还没有组件',
+                      subtitle: '点击右上角编辑按钮，或添加一个组件',
+                      action: FilledButton(onPressed: _openAddWidgets, child: const Text('添加组件')),
+                    ),
+                  const SizedBox(height: 10),
+                  Center(
+                    child: Text(
+                      _busy ? '正在同步设备状态…' : '刚刚更新 · ${_clock(util?.sampledAt)}',
+                      style: context.texts.labelSmall?.copyWith(color: c.textTertiary),
                     ),
                   ),
+                ],
+              ),
+            ),
+            // 顶部头像/搜索/通知常驻；下滑时搜索框收起为搜索图标。
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: Container(
+                padding: const EdgeInsets.fromLTRB(20, 6, 20, 12),
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: _topCollapsed
+                        ? [c.surface, c.surface.withValues(alpha: 0.94)]
+                        : [c.surface.withValues(alpha: 0.98), c.surface.withValues(alpha: 0.0)],
+                  ),
+                  boxShadow: _topCollapsed ? [BoxShadow(color: Colors.black.withValues(alpha: 0.10), blurRadius: 12, offset: const Offset(0, 4))] : null,
                 ),
-              if (state.homeWidgets.isEmpty)
-                EmptyHint(
-                  icon: Icons.dashboard_customize_rounded,
-                  title: '首页还没有组件',
-                  subtitle: '点击右上角编辑按钮，或添加一个组件',
-                  action: FilledButton(onPressed: _openAddWidgets, child: const Text('添加组件')),
-                ),
-              const SizedBox(height: 10),
-              Center(
-                child: Text(
-                  _busy ? '正在同步设备状态…' : '刚刚更新 · ${_clock(util?.sampledAt)}',
-                  style: context.texts.labelSmall?.copyWith(color: c.textTertiary),
+                child: SafeArea(
+                  bottom: false,
+                  child: _TopBar(
+                    editing: _editing,
+                    collapsed: _topCollapsed,
+                    onAvatar: () => widget.onOpenTab(4),
+                    onSearch: () => _showSearchHint(context),
+                    onTransfers: () => widget.onOpenTab(2),
+                    onBell: () => _showNotice(context),
+                    onEdit: () {
+                      final next = !_editing;
+                      setState(() => _editing = next);
+                      context.read<AppState>().setHomeEditing(next);
+                    },
+                  ),
                 ),
               ),
-            ],
-          ),
+            ),
+            // 编辑模式底部固定操作条（底部导航此时已隐藏，不会重叠）。
+          ],
         ),
       ),
     );
@@ -408,11 +421,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       danger: true,
     );
     if (!ok) return;
+    if (!mounted) return;
     try {
       await context.read<AppState>().service!.power(action);
       if (mounted) showToast(context, isShutdown ? '已发送关机指令' : '已发送重启指令');
     } on DsmException catch (e) {
-      if (mounted) showToast(context, e.message, icon: Icons.error_outline_rounded);
+      if (mounted) showErrorToast(context, e.message);
     }
   }
 
@@ -500,6 +514,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
 class _TopBar extends StatelessWidget {
   final bool editing;
+  final bool collapsed;
   final VoidCallback onAvatar;
   final VoidCallback onSearch;
   final VoidCallback onTransfers;
@@ -507,6 +522,7 @@ class _TopBar extends StatelessWidget {
   final VoidCallback onEdit;
   const _TopBar({
     required this.editing,
+    this.collapsed = false,
     required this.onAvatar,
     required this.onSearch,
     required this.onTransfers,
@@ -529,7 +545,33 @@ class _TopBar extends StatelessWidget {
           ),
         ),
         const SizedBox(width: 12),
-        Expanded(child: SearchPill(onTap: onSearch, hint: '搜索文件、套件')),
+        Expanded(
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 240),
+            transitionBuilder: (child, anim) => ScaleTransition(scale: anim, child: child),
+            child: collapsed
+                ? Row(
+                    key: const ValueKey('icon'),
+                    mainAxisSize: MainAxisSize.max,
+                    children: [
+                      GestureDetector(
+                        onTap: onSearch,
+                        child: Container(
+                          width: 38,
+                          height: 38,
+                          decoration: BoxDecoration(color: c.surfaceAlt, borderRadius: BorderRadius.circular(13)),
+                          child: Icon(Icons.search_rounded, size: 20, color: c.textSecondary),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: ConnectionStatus(online: state.online, latencyMs: state.latencyMs, lan: isLanAddress(state.server?.host ?? '')),
+                      ),
+                    ],
+                  )
+                : SearchPill(key: const ValueKey('pill'), onTap: onSearch, hint: '搜索文件、套件'),
+          ),
+        ),
         const SizedBox(width: 4),
         if (editing)
           TextButton(
@@ -614,7 +656,7 @@ class _DeviceHeader extends StatelessWidget {
               InfoRow(label: '型号', value: info?.model ?? '—'),
               InfoRow(label: 'DSM 版本', value: info?.dsmLabel ?? '—'),
               InfoRow(label: '运行时间', value: info == null ? '—' : formatUptime(info.uptime)),
-              InfoRow(label: 'CPU 温度', value: info == null || info.temperature <= 0 ? '无法获取' : '${info.temperature.toStringAsFixed(0)} °C'),
+              InfoRow(label: 'CPU 温度', value: info == null || info.temperature <= 0 ? 'null' : '${info.temperature.toStringAsFixed(0)} °C'),
               InfoRow(label: '序列号', value: (info?.serial.isNotEmpty ?? false) ? info!.serial : '—'),
             ],
           ),
@@ -628,10 +670,12 @@ class _DeviceHeader extends StatelessWidget {
 
 class _QuickGrid extends StatelessWidget {
   final void Function(int) onOpenTab;
-  const _QuickGrid({required this.onOpenTab});
+  final bool editing;
+  const _QuickGrid({required this.onOpenTab, this.editing = false});
 
   @override
   Widget build(BuildContext context) {
+    final appState = context.watch<AppState>();
     final items = <_QuickItem>[
       _QuickItem(label: '文件管理', icon: Icons.folder_rounded, colors: const [Color(0xFF63B3FF), Color(0xFF2E7BFF)], onTap: () => onOpenTab(1)),
       _QuickItem(label: '下载', icon: Icons.download_rounded, colors: const [Color(0xFF4BE0A8), Color(0xFF16C08E)], onTap: () => onOpenTab(2)),
@@ -640,6 +684,12 @@ class _QuickGrid extends StatelessWidget {
         icon: Icons.photo_library_rounded,
         colors: const [Color(0xFFB59BFF), Color(0xFF8A6BFF)],
         onTap: () => Navigator.of(context).push(appRoute(const PhotosPage())),
+      ),
+      _QuickItem(
+        label: '视频',
+        icon: Icons.play_circle_outline_rounded,
+        colors: const [Color(0xFF6EC6FF), Color(0xFF3F8CFF)],
+        onTap: () => Navigator.of(context).push(appRoute(const VideoPage())),
       ),
       _QuickItem(label: '套件中心', icon: Icons.storefront_rounded, colors: const [Color(0xFF5B9BFF), Color(0xFF3A6FF5)], onTap: () => onOpenTab(3)),
       _QuickItem(
@@ -675,11 +725,14 @@ class _QuickGrid extends StatelessWidget {
       _QuickItem(
         label: 'Docker',
         icon: Icons.widgets_rounded,
+        iconAsset: 'assets/icons/docker.png',
         colors: const [Color(0xFF3DA9FC), Color(0xFF2496ED)],
         onTap: () => Navigator.of(context).push(appRoute(const DockerPage())),
       ),
     ];
 
+    // 编辑模式显示所有入口（含已隐藏的，供重新勾选），平时过滤掉隐藏项。
+    final shown = editing ? items : items.where((e) => !appState.hiddenQuickEntries.contains(e.label)).toList();
     return GridView.count(
       crossAxisCount: 5,
       shrinkWrap: true,
@@ -689,24 +742,61 @@ class _QuickGrid extends StatelessWidget {
       crossAxisSpacing: 4,
       childAspectRatio: 0.78,
       children: [
-        for (final item in items)
-          GestureDetector(
-            onTap: item.onTap,
-            behavior: HitTestBehavior.opaque,
-            child: Column(
-              children: [
-                AppIconTile(icon: item.icon, colors: item.colors, size: 54),
-                const SizedBox(height: 7),
-                Text(
-                  item.label,
-                  style: context.texts.labelMedium?.copyWith(fontSize: 11.5, color: context.colors.textSecondary),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ],
-            ),
-          ),
+        for (final item in shown) _quickTile(context, item, appState),
       ],
+    );
+  }
+
+  Widget _quickTile(BuildContext context, _QuickItem item, AppState appState) {
+    final c = context.colors;
+    final hidden = appState.hiddenQuickEntries.contains(item.label);
+    return GestureDetector(
+      onTap: editing ? () => appState.toggleQuickEntry(item.label) : item.onTap,
+      behavior: HitTestBehavior.opaque,
+      child: Stack(
+        children: [
+          Column(
+            children: [
+              Opacity(
+                opacity: editing && hidden ? 0.4 : 1,
+                child: item.iconAsset != null
+                    // 品牌 logo 也塞进同一套渐变图标块，并染成白色，保持与其它入口一致。
+                    ? AppIconTile(
+                        colors: item.colors,
+                        size: 54,
+                        child: Padding(
+                          padding: const EdgeInsets.all(11),
+                          child: Image.asset(
+                            item.iconAsset!,
+                            fit: BoxFit.contain,
+                            color: Colors.white,
+                            colorBlendMode: BlendMode.srcIn,
+                          ),
+                        ),
+                      )
+                    : AppIconTile(icon: item.icon, colors: item.colors, size: 54),
+              ),
+              const SizedBox(height: 7),
+              Text(
+                item.label,
+                style: context.texts.labelMedium?.copyWith(fontSize: 11.5, color: editing && hidden ? c.textTertiary : c.textSecondary),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
+          ),
+          if (editing)
+            Positioned(
+              top: 0,
+              right: 8,
+              child: Icon(
+                hidden ? Icons.check_circle_outline_rounded : Icons.check_circle_rounded,
+                size: 18,
+                color: hidden ? c.textTertiary : c.primary,
+              ),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -716,7 +806,8 @@ class _QuickItem {
   final IconData icon;
   final List<Color> colors;
   final VoidCallback onTap;
-  const _QuickItem({required this.label, required this.icon, required this.colors, required this.onTap});
+  final String? iconAsset;
+  const _QuickItem({required this.label, required this.icon, required this.colors, required this.onTap, this.iconAsset});
 }
 
 class _WidgetMeta {
@@ -752,7 +843,8 @@ class _WidgetCardHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SectionHeader(title: title, icon: icon, iconColor: color, iconBg: color.withValues(alpha: 0.12), action: action, onAction: onAction);
+    final effective = unifiedAccent(context, color);
+    return SectionHeader(title: title, icon: icon, iconColor: effective, iconBg: effective.withValues(alpha: 0.12), action: action, onAction: onAction);
   }
 }
 
@@ -847,8 +939,8 @@ class _ResourceCard extends StatelessWidget {
                 const SizedBox(width: 10),
                 Expanded(
                   child: _MiniStat(title: '温度', children: [
-                    _MiniStatLine(label: 'CPU', value: cpuTemp > 0 ? '${cpuTemp.toStringAsFixed(0)}°C' : '无法获取'),
-                    _MiniStatLine(label: '硬盘', value: avgDiskTemp == null ? '无法获取' : '${avgDiskTemp.toStringAsFixed(0)}°C'),
+                    _MiniStatLine(label: 'CPU', value: cpuTemp > 0 ? '${cpuTemp.toStringAsFixed(0)}°C' : 'null'),
+                    _MiniStatLine(label: '硬盘', value: avgDiskTemp == null ? 'null' : '${avgDiskTemp.toStringAsFixed(0)}°C'),
                   ]),
                 ),
               ],
@@ -990,7 +1082,7 @@ class _VolumeRow extends StatelessWidget {
         SoftProgressBar(
           value: volume.ratio,
           height: 6,
-          colors: warn ? const [Color(0xFFFFB020), Color(0xFFFF8A3D)] : const [Color(0xFF2E6BFF), Color(0xFF63A0FF)],
+          colors: warn ? const [Color(0xFFFFB020), Color(0xFFFF8A3D)] : unifiedAccentColors(context, const [Color(0xFF2E6BFF), Color(0xFF63A0FF)]),
         ),
       ],
     );
@@ -1069,7 +1161,7 @@ class _OverviewCard extends StatelessWidget {
           Divider(height: 1, color: c.border.withValues(alpha: 0.6)),
           InfoRow(label: '运行时间', value: info == null ? '—' : formatUptime(info!.uptime)),
           Divider(height: 1, color: c.border.withValues(alpha: 0.6)),
-          InfoRow(label: 'CPU 温度', value: info == null || info!.temperature <= 0 ? '无法获取' : '${info!.temperature.toStringAsFixed(0)} °C'),
+          InfoRow(label: 'CPU 温度', value: info == null || info!.temperature <= 0 ? 'null' : '${info!.temperature.toStringAsFixed(0)} °C'),
           Divider(height: 1, color: c.border.withValues(alpha: 0.6)),
           InfoRow(label: '内存', value: info == null || info!.ramMb == 0 ? '—' : formatBytes(info!.ramMb * 1024 * 1024)),
         ],
@@ -1194,7 +1286,7 @@ class _DisksCard extends StatelessWidget {
                     Icon(Icons.storage_rounded, size: 16, color: c.textTertiary),
                     const SizedBox(width: 8),
                     Expanded(child: Text(disks[i].id.toUpperCase(), style: context.texts.titleSmall?.copyWith(fontSize: 12.5))),
-                    Text(disks[i].temperature > 0 ? '${disks[i].temperature.toStringAsFixed(0)}°C' : '温度无法获取',
+                    Text(disks[i].temperature > 0 ? '${disks[i].temperature.toStringAsFixed(0)}°C' : 'null',
                         style: context.texts.labelSmall?.copyWith(color: disks[i].temperature > 0 ? c.textSecondary : c.textTertiary, fontSize: 10.5)),
                     const SizedBox(width: 8),
                     Container(width: 6, height: 6, decoration: BoxDecoration(color: disks[i].status == 'normal' ? c.success : c.warning, shape: BoxShape.circle)),
@@ -1348,6 +1440,8 @@ class _PhotosCard extends StatelessWidget {
                                 photos[i].thumbUrl,
                                 headers: photos[i].headers,
                                 fit: BoxFit.cover,
+                                // 预览格高 86 逻辑像素，按 3x 屏取 258，避免按原图解码。
+                                cacheWidth: 258,
                                 errorBuilder: (_, __, ___) => Container(color: c.surfaceAlt, child: Icon(Icons.broken_image_rounded, size: 20, color: c.textTertiary)),
                               ),
                       ),
@@ -1510,4 +1604,103 @@ class _DockerCard extends StatelessWidget {
       ),
     );
   }
+}
+/// 添加组件面板：首页自身和编辑态操作条（由 Shell 承载）都会调用。
+void showAddWidgetSheet(BuildContext context) {
+  final state = context.read<AppState>();
+  final available = HomeWidgetType.values.where((t) => !state.homeWidgets.contains(t)).toList();
+  showAppSheet(
+    context,
+    title: '添加首页组件',
+    subtitle: available.isEmpty ? '所有组件都已经在首页了' : '点击可先预览，再决定是否添加',
+    children: [
+      for (final type in available)
+        SheetAction(
+          icon: _meta(type).icon,
+          iconColor: unifiedAccent(context, _meta(type).color),
+          label: _meta(type).label,
+          subtitle: _meta(type).description,
+          onTap: () {
+            Navigator.pop(context);
+            showWidgetPreviewSheet(context, type);
+          },
+        ),
+      if (available.isEmpty)
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          child: Text('你已经添加了全部组件。', style: context.texts.bodySmall?.copyWith(color: context.colors.textTertiary)),
+        ),
+    ],
+  );
+}
+
+/// 添加前先预览组件外观，确认后才加入首页。
+void showWidgetPreviewSheet(BuildContext context, HomeWidgetType type) {
+  final meta = _meta(type);
+  final c = context.colors;
+  showAppSheet(
+    context,
+    title: '预览 · ${meta.label}',
+    subtitle: meta.description,
+    children: [
+      SoftCard(
+        padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SectionHeader(
+              title: meta.label,
+              icon: meta.icon,
+              iconColor: unifiedAccent(context, meta.color),
+              iconBg: unifiedAccent(context, meta.color).withValues(alpha: 0.12),
+              action: '预览',
+            ),
+            const SizedBox(height: 16),
+            // 结构示意：图标 + 两条骨架条，代表组件内容区。
+            Row(
+              children: [
+                Container(
+                  width: 46,
+                  height: 46,
+                  decoration: BoxDecoration(color: unifiedAccent(context, meta.color).withValues(alpha: 0.12), borderRadius: BorderRadius.circular(14)),
+                  child: Icon(meta.icon, size: 22, color: unifiedAccent(context, meta.color)),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Container(height: 10, width: 120, decoration: BoxDecoration(color: c.textTertiary.withValues(alpha: 0.18), borderRadius: BorderRadius.circular(6))),
+                      const SizedBox(height: 8),
+                      Container(height: 10, width: 180, decoration: BoxDecoration(color: c.textTertiary.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(6))),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(child: Container(height: 10, decoration: BoxDecoration(color: c.textTertiary.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(6)))),
+                const SizedBox(width: 10),
+                Expanded(child: Container(height: 10, decoration: BoxDecoration(color: c.textTertiary.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(6)))),
+              ],
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 12),
+      SizedBox(
+        height: 48,
+        child: FilledButton.icon(
+          onPressed: () {
+            Navigator.pop(context);
+            context.read<AppState>().toggleHomeWidget(type, true);
+          },
+          icon: const Icon(Icons.add_rounded, size: 19),
+          label: const Text('添加到首页'),
+        ),
+      ),
+    ],
+  );
 }

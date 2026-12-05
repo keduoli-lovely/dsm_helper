@@ -101,6 +101,8 @@ class SearchPill extends StatelessWidget {
   final ValueChanged<String>? onSubmitted;
   final bool autofocus;
   final Widget? trailing;
+  /// 紧凑模式：更小的高度与字号，避免搜索框过于抢眼。
+  final bool compact;
 
   const SearchPill({
     super.key,
@@ -111,25 +113,28 @@ class SearchPill extends StatelessWidget {
     this.onSubmitted,
     this.autofocus = false,
     this.trailing,
+    this.compact = true,
   });
 
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
+    final iconSize = compact ? 18.0 : 21.0;
+    final fontSize = compact ? 13.0 : 15.0;
     final inner = Row(
       children: [
-        const SizedBox(width: 15),
-        Icon(Icons.search_rounded, size: 21, color: c.textTertiary),
-        const SizedBox(width: 9),
+        SizedBox(width: compact ? 12 : 15),
+        Icon(Icons.search_rounded, size: iconSize, color: c.textTertiary),
+        SizedBox(width: compact ? 7 : 9),
         Expanded(
           child: controller == null
-              ? Text(hint, style: context.texts.bodyMedium?.copyWith(color: c.textTertiary, fontSize: 15), maxLines: 1)
+              ? Text(hint, style: context.texts.bodyMedium?.copyWith(color: c.textTertiary, fontSize: fontSize), maxLines: 1)
               : TextField(
                   controller: controller,
                   autofocus: autofocus,
                   onChanged: onChanged,
                   onSubmitted: onSubmitted,
-                  style: context.texts.bodyLarge,
+                  style: context.texts.bodyLarge?.copyWith(fontSize: fontSize + 1),
                   decoration: InputDecoration(
                     isDense: true,
                     filled: false,
@@ -138,22 +143,22 @@ class SearchPill extends StatelessWidget {
                     enabledBorder: InputBorder.none,
                     focusedBorder: InputBorder.none,
                     contentPadding: EdgeInsets.zero,
-                    hintStyle: context.texts.bodyMedium?.copyWith(color: c.textTertiary, fontSize: 15),
+                    hintStyle: context.texts.bodyMedium?.copyWith(color: c.textTertiary, fontSize: fontSize),
                   ),
                 ),
         ),
         if (trailing != null) trailing!,
-        const SizedBox(width: 12),
+        SizedBox(width: compact ? 10 : 12),
       ],
     );
     return GestureDetector(
       onTap: onTap,
       behavior: HitTestBehavior.opaque,
       child: Container(
-        height: 46,
+        height: compact ? 38 : 46,
         decoration: BoxDecoration(
           color: c.surface,
-          borderRadius: BorderRadius.circular(23),
+          borderRadius: BorderRadius.circular(compact ? 19 : 23),
           boxShadow: c.cardShadow,
         ),
         child: inner,

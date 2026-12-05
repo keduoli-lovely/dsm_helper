@@ -48,6 +48,9 @@ class FileEntryTile extends StatelessWidget {
   final VoidCallback? onMore;
   final bool showMore;
   final Widget? trailing;
+  /// 图片文件的缩略图地址；为空时显示默认图标。
+  final String? thumbnailUrl;
+  final Map<String, String> thumbnailHeaders;
 
   const FileEntryTile({
     super.key,
@@ -56,12 +59,15 @@ class FileEntryTile extends StatelessWidget {
     this.onMore,
     this.showMore = true,
     this.trailing,
+    this.thumbnailUrl,
+    this.thumbnailHeaders = const {},
   });
 
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
     final visual = visualFor(entry.kind, extension: entry.extension);
+    final gradientColors = unifiedAccentColors(context, visual.colors);
     final subtitle = entry.isDir
         ? '文件夹'
         : [formatBytes(entry.size), if (entry.mtime != null) formatDate(entry.mtime)].join(' · ');
@@ -78,12 +84,21 @@ class FileEntryTile extends StatelessWidget {
               height: 42,
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(14),
-                gradient: LinearGradient(colors: visual.colors),
+                gradient: LinearGradient(colors: gradientColors),
                 boxShadow: [
-                  BoxShadow(color: visual.colors.last.withValues(alpha: 0.24), blurRadius: 12, offset: const Offset(0, 5)),
+                  BoxShadow(color: gradientColors.last.withValues(alpha: 0.24), blurRadius: 12, offset: const Offset(0, 5)),
                 ],
               ),
-              child: Icon(visual.icon, size: 21, color: Colors.white),
+              clipBehavior: Clip.antiAlias,
+              child: (entry.kind == FileKind.image && thumbnailUrl != null && thumbnailUrl!.isNotEmpty)
+                  ? Image.network(
+                      thumbnailUrl!,
+                      headers: thumbnailHeaders,
+                      fit: BoxFit.cover,
+                      cacheWidth: 168,
+                      errorBuilder: (_, __, ___) => Icon(visual.icon, size: 21, color: Colors.white),
+                    )
+                  : Icon(visual.icon, size: 21, color: Colors.white),
             ),
             const SizedBox(width: 12),
             Expanded(

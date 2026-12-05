@@ -1,27 +1,35 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 
+import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 
 /// 飞牛风格的彩色渐变图标块（圆角方形，带轻微高光）。
 class AppIconTile extends StatelessWidget {
-  final IconData icon;
+  final IconData? icon;
   final List<Color> colors;
   final double size;
   final double? iconSize;
   final bool glow;
 
+  /// 用自定义图形（如图片 logo）替代内置 Icon，尺寸与 Icon 保持一致。
+  final Widget? child;
+
   const AppIconTile({
     super.key,
-    required this.icon,
+    this.icon,
     required this.colors,
     this.size = 56,
     this.iconSize,
     this.glow = true,
-  });
+    this.child,
+  }) : assert(icon != null || child != null, 'AppIconTile 需要 icon 或 child');
 
   @override
   Widget build(BuildContext context) {
     final radius = size * 0.3;
+    final state = context.watch<AppState>();
+    final effectiveColors = state.unifyAccent ? [state.accentColor, state.accentColor.withValues(alpha: 0.78)] : colors;
     return Container(
       width: size,
       height: size,
@@ -30,12 +38,12 @@ class AppIconTile extends StatelessWidget {
         gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: colors,
+          colors: effectiveColors,
         ),
         boxShadow: glow
             ? [
                 BoxShadow(
-                  color: colors.last.withValues(alpha: 0.30),
+                  color: effectiveColors.last.withValues(alpha: 0.30),
                   blurRadius: size * 0.34,
                   offset: Offset(0, size * 0.12),
                 ),
@@ -61,7 +69,10 @@ class AppIconTile extends StatelessWidget {
               ),
             ),
           ),
-          Center(child: Icon(icon, size: iconSize ?? size * 0.46, color: Colors.white)),
+          Center(
+            child: child ??
+                Icon(icon, size: iconSize ?? size * 0.46, color: Colors.white),
+          ),
         ],
       ),
     );
@@ -126,8 +137,9 @@ class RingGauge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final start = color ?? c.primary;
-    final end = endColor ?? const Color(0xFF5C9BFF);
+    final unified = context.watch<AppState>().unifyAccent;
+    final start = unified ? c.primary : (color ?? c.primary);
+    final end = unified ? c.primary.withValues(alpha: 0.72) : (endColor ?? const Color(0xFF5C9BFF));
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
