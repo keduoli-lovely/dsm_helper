@@ -24,6 +24,7 @@ import 'docker_page.dart';
 import 'files_browser_page.dart';
 import 'logs_page.dart';
 import 'monitor_page.dart';
+import 'music_page.dart';
 import 'photos_page.dart';
 import 'shared_links_page.dart';
 import 'storage_page.dart';
@@ -52,6 +53,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final ScrollController _scroll = ScrollController();
   bool _topCollapsed = false;
 
+  /// 顶部是否已经盖住内容：只用来决定顶栏要不要铺底色/投影。
+  /// 与 [_topCollapsed]（搜索框收起）分开——搜索框到 80 才收，
+  /// 但底色必须一开始滑动就出现，否则内容会从透明的顶栏下穿过去。
+  bool _topScrolled = false;
+
   @override
   void initState() {
     super.initState();
@@ -78,7 +84,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   void _onScroll() {
     final collapsed = _scroll.offset > 80;
+    final scrolled = _scroll.offset > 4;
     if (collapsed != _topCollapsed && mounted) setState(() => _topCollapsed = collapsed);
+    if (scrolled != _topScrolled && mounted) setState(() => _topScrolled = scrolled);
   }
 
   @override
@@ -282,15 +290,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               top: 0,
               left: 0,
               right: 0,
-              child: Container(
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
                 padding: const EdgeInsets.fromLTRB(20, 6, 20, 12),
                 decoration: BoxDecoration(
+                  // 未滚动时完全透明：让整页渐变背景一直铺到屏幕最顶端，
+                  // 否则顶栏会在状态栏位置压出一条浅色空带，看着像「没铺满」。
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
-                    colors: _topCollapsed
-                        ? [c.surface, c.surface.withValues(alpha: 0.94)]
-                        : [c.surface.withValues(alpha: 0.98), c.surface.withValues(alpha: 0.0)],
+                    colors: _topScrolled
+                        ? [
+                            c.surface.withValues(alpha: 0.98),
+                            c.surface.withValues(alpha: _topCollapsed ? 0.94 : 0.0),
+                          ]
+                        : [Colors.transparent, Colors.transparent],
                   ),
                   boxShadow: _topCollapsed ? [BoxShadow(color: Colors.black.withValues(alpha: 0.10), blurRadius: 12, offset: const Offset(0, 4))] : null,
                 ),
@@ -564,8 +578,12 @@ class _TopBar extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(width: 12),
-                      Expanded(
-                        child: ConnectionStatus(online: state.online, latencyMs: state.latencyMs, lan: isLanAddress(state.server?.host ?? '')),
+                      // 胶囊放在 Flexible 里并裁剪：宽度不足时内部文字省略，
+                      // 不会溢出压到右侧的传输 / 通知 / 编辑按钮。
+                      Flexible(
+                        child: ClipRect(
+                          child: ConnectionStatus(online: state.online, latencyMs: state.latencyMs, lan: isLanAddress(state.server?.host ?? '')),
+                        ),
                       ),
                     ],
                   )
@@ -690,6 +708,12 @@ class _QuickGrid extends StatelessWidget {
         icon: Icons.play_circle_outline_rounded,
         colors: const [Color(0xFF6EC6FF), Color(0xFF3F8CFF)],
         onTap: () => Navigator.of(context).push(appRoute(const VideoPage())),
+      ),
+      _QuickItem(
+        label: '音乐',
+        icon: Icons.music_note_rounded,
+        colors: const [Color(0xFFFF9FB6), Color(0xFFFF6E93)],
+        onTap: () => Navigator.of(context).push(appRoute(const MusicPage())),
       ),
       _QuickItem(label: '套件中心', icon: Icons.storefront_rounded, colors: const [Color(0xFF5B9BFF), Color(0xFF3A6FF5)], onTap: () => onOpenTab(3)),
       _QuickItem(
@@ -1377,21 +1401,29 @@ class _ActionTile extends StatelessWidget {
   final String label;
   final Color color;
   final VoidCallback onTap;
-  const _ActionTile({required this.icon, required this.label, required this.color, required this.onTap});
+  const _ActionTile({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.onTap,
+  });
 
   @override
   Widget build(BuildContext context) {
+    final c = context.colors;
+    // 统一配色开启时图标色跟随主题色。
+    final effective = context.read<AppState>().unifyAccent ? c.primary : color;
     return GestureDetector(
       onTap: onTap,
       behavior: HitTestBehavior.opaque,
       child: Container(
         padding: const EdgeInsets.symmetric(vertical: 13),
-        decoration: BoxDecoration(color: color.withValues(alpha: 0.09), borderRadius: BorderRadius.circular(14)),
+        decoration: BoxDecoration(color: effective.withValues(alpha: 0.09), borderRadius: BorderRadius.circular(14)),
         child: Column(
           children: [
-            Icon(icon, size: 20, color: color),
+            Icon(icon, size: 20, color: effective),
             const SizedBox(height: 6),
-            Text(label, style: context.texts.labelSmall?.copyWith(color: color, fontSize: 11)),
+            Text(label, style: context.texts.labelSmall?.copyWith(color: effective, fontSize: 11)),
           ],
         ),
       ),

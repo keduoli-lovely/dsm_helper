@@ -108,14 +108,30 @@ class ConnectionStatus extends StatelessWidget {
         children: [
           Container(width: 6, height: 6, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
           const SizedBox(width: 6),
+          // 宽度不够时优先保住「已连接」，延迟与「局域网」依次被省略，
+          // 避免胶囊溢出压到右侧的传输 / 通知 / 编辑按钮。
           Text(label, style: context.texts.labelSmall?.copyWith(color: color, fontSize: 10.5, fontWeight: FontWeight.w600, height: 1.1)),
           if (online == true && latencyMs != null) ...[
             const SizedBox(width: 5),
-            Text('· $latencyMs ms', style: context.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5)),
+            Flexible(
+              child: Text(
+                '· $latencyMs ms',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: context.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5),
+              ),
+            ),
           ],
           if (lan) ...[
             const SizedBox(width: 5),
-            Text('· 局域网', style: context.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5, height: 1.1)),
+            Flexible(
+              child: Text(
+                '· 局域网',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: context.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5, height: 1.1),
+              ),
+            ),
           ],
         ],
       ),

@@ -93,52 +93,189 @@ class _TasksPageState extends State<TasksPage> {
     }
   }
 
+  /// 编辑计划任务：参考 DSM 网页版的「常规 / 计划 / 任务设置」三标签。
+  ///
+  /// 早先只有一个名称 + cron 输入框，执行权限、启用状态、重复方式都改不了。
   Future<void> _edit(ScheduledTask task) async {
+    final service = context.read<AppState>().service;
+    if (service == null) return;
+    // 执行用户列表：读取失败不阻断编辑，只是不提供下拉选项。
+    List<DsmUser> users = const [];
+    try {
+      users = await service.users();
+    } catch (_) {}
+    if (!mounted) return;
+
     final nameCtrl = TextEditingController(text: task.name);
-    // 从原始配置里尽力还原 cron 表达式。
     final schedule = (task.raw['schedule'] as Map?)?.cast<String, dynamic>() ?? const {};
     final cron = (schedule['cron'] as Map?)?.cast<String, dynamic>() ?? const {};
     final initialCron = cron.isNotEmpty
         ? '${cron['minute'] ?? '*'} ${cron['hour'] ?? '*'} ${cron['day_of_month'] ?? '*'} ${cron['month'] ?? '*'} ${cron['day_of_week'] ?? '*'}'
         : '';
     final cronCtrl = TextEditingController(text: initialCron);
+    var enabled = task.enabled;
+    var owner = '${task.raw['owner'] ?? task.raw['user'] ?? ''}';
+    // 若当前 owner 不在用户列表里，仍保留为可选项，避免保存时被悄悄改掉。
+    final ownerOptions = <String>[
+      if (owner.isNotEmpty && !users.any((u) => u.name == owner)) owner,
+      ...users.map((u) => u.name),
+    ];
+    var tab = 0;
+    String? inlineError;
+
     final result = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('编辑计划任务'),
-        content: SizedBox(
-          width: 300,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: '任务名称')),
-              const SizedBox(height: 12),
-              TextField(controller: cronCtrl, decoration: const InputDecoration(labelText: '执行时间 (cron)', hintText: '分 时 日 月 周，例如 0 3 * * *')),
-              const SizedBox(height: 8),
-              Text('留空则不修改执行时间；具体字段兼容性取决于 DSM 版本。', style: context.texts.labelSmall?.copyWith(color: context.colors.textTertiary, fontSize: 10.5, height: 1.4)),
+      builder: (ctx) {
+        final c = ctx.colors;
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
+            title: Text('编辑计划任务', style: ctx.texts.titleMedium),
+            contentPadding: const EdgeInsets.fromLTRB(20, 14, 20, 6),
+            content: SizedBox(
+              width: 330,
+              // 三标签：常规 / 计划 / 任务设置。
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      for (var i = 0; i < 3; i++)
+                        Expanded(
+                          child: GestureDetector(
+                            onTap: () => setDialogState(() => tab = i),
+                            child: Container(
+                              height: 34,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: tab == i ? c.primary.withValues(alpha: 0.12) : Colors.transparent,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                const ['常规', '计划', '任务设置'][i],
+                                style: ctx.texts.labelLarge?.copyWith(
+                                  color: tab == i ? c.primary : c.textSecondary,
+                                  fontWeight: tab == i ? FontWeight.w600 : FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  if (tab == 0) ...[
+                    TextField(
+                      controller: nameCtrl,
+                      decoration: const InputDecoration(labelText: '任务名称', hintText: '例如：stop_down'),
+                    ),
+                    const SizedBox(height: 14),
+                    // 任务类型只读展示：DSM 的任务类型创建后不可更改。
+                    Text('任务类型', style: ctx.texts.labelSmall?.copyWith(color: c.textTertiary)),
+                    const SizedBox(height: 4),
+                    Text(_taskTypeLabel(task), style: ctx.texts.bodyMedium),
+                  ] else if (tab == 1) ...[
+                    TextField(
+                      controller: cronCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '执行时间 (cron)',
+                        hintText: '分 时 日 月 周，例如 0 3 * * *',
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      '五段依次为：分 时 日 月 周。「0 3 * * *」表示每天 03:00 执行；'
+                      '「0 3 * * 1」表示每周一 03:00 执行。留空则不修改执行时间。',
+                      style: ctx.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5, height: 1.5),
+                    ),
+                  ] else ...[
+                    // 执行权限：DSM 里对应「任务设置」里的执行用户。
+                    if (ownerOptions.isEmpty)
+                      Text('未能读取用户列表，可稍后在 DSM 中修改执行权限。',
+                          style: ctx.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5, height: 1.4))
+                    else
+                      DropdownButtonFormField<String>(
+                        initialValue: ownerOptions.contains(owner) ? owner : null,
+                        isExpanded: true,
+                        decoration: const InputDecoration(labelText: '执行权限（用户）'),
+                        hint: const Text('选择执行该任务的用户'),
+                        items: [
+                          for (final u in ownerOptions)
+                            DropdownMenuItem(value: u, child: Text(u, overflow: TextOverflow.ellipsis)),
+                        ],
+                        onChanged: (v) => setDialogState(() => owner = v ?? ''),
+                      ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(child: Text('启用该任务', style: ctx.texts.bodyMedium)),
+                        Switch(value: enabled, onChanged: (v) => setDialogState(() => enabled = v)),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text('停用后任务保留，但不会按计划自动执行。',
+                        style: ctx.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5, height: 1.4)),
+                  ],
+                  if (inlineError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(inlineError!, style: ctx.texts.labelSmall?.copyWith(color: c.danger)),
+                  ],
+                ],
+              ),
+            ),
+            actionsPadding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+            actions: [
+              SizedBox(width: 96, child: TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消'))),
+              const SizedBox(width: 8),
+              SizedBox(width: 96, child: FilledButton(
+                style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(40), padding: EdgeInsets.zero),
+                onPressed: () {
+                  final cronText = cronCtrl.text.trim();
+                  // cron 必须是 5 段，否则 DSM 会回参数错误。
+                  if (cronText.isNotEmpty && cronText.split(RegExp(r'\s+')).length != 5) {
+                    setDialogState(() => inlineError = 'cron 需为 5 段：分 时 日 月 周');
+                    return;
+                  }
+                  Navigator.pop(ctx, true);
+                },
+                child: const Text('保存'),
+              )),
             ],
           ),
-        ),
-        actions: [
-          SizedBox(width: 92, child: TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消'))),
-          const SizedBox(width: 8),
-          SizedBox(width: 92, child: FilledButton(
-            style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(40), padding: EdgeInsets.zero),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('保存'),
-          )),
-        ],
-      ),
+        );
+      },
     );
-    if (result != true) return;
+    if (result != true) {
+      nameCtrl.dispose();
+      cronCtrl.dispose();
+      return;
+    }
     final newName = nameCtrl.text.trim();
     final newCron = cronCtrl.text.trim();
+    nameCtrl.dispose();
+    cronCtrl.dispose();
     await _performSave(() async {
-      await context.read<AppState>().service!.saveTask(task, name: newName.isEmpty ? null : newName, cron: newCron.isEmpty ? null : newCron);
+      await service.saveTask(
+        task,
+        name: newName.isEmpty ? null : newName,
+        cron: newCron.isEmpty ? null : newCron,
+        enabled: enabled,
+        owner: owner.isEmpty ? null : owner,
+      );
       if (mounted) showToast(context, '已保存「${newName.isEmpty ? task.name : newName}」');
       await _load();
     });
+  }
+
+  /// 任务类型的中文说明（只读展示）。
+  static String _taskTypeLabel(ScheduledTask task) {
+    final type = '${task.raw['type'] ?? ''}'.toLowerCase();
+    if (type.isEmpty) return '未指定';
+    if (type.contains('script')) return '脚本';
+    if (type.contains('recycle') || type.contains('bin')) return '回收站清理';
+    if (type.contains('beep')) return '蜂鸣器控制';
+    if (type.contains('service')) return '服务控制';
+    return task.raw['type'].toString();
   }
 
   Future<void> _performSave(Future<void> Function() action) async {

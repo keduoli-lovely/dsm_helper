@@ -172,7 +172,7 @@ class DsmService {
       api: 'SYNO.FileStation.Extract',
       method: 'list',
       version: 2,
-      params: {'path': path, 'offset': 0, 'limit': 1000, if (password.isNotEmpty) 'password': password},
+      params: {'file_path': path, 'offset': 0, 'limit': 1000, if (password.isNotEmpty) 'password': password},
     );
     final files = (data['files'] as List?) ?? const [];
     return files.whereType<Map>().map((raw) {
@@ -187,6 +187,9 @@ class DsmService {
   }
 
   /// 解压到指定目录。overwrite=true 时覆盖同名文件。
+  ///
+  /// 参数名必须是 `file_path` / `dest_folder_path`；早先用的 `path` / `dest_path`
+  /// 是错的，DSM 会直接回 101（参数错误）。目标目录必须已存在，DSM 不会自动创建。
   Future<void> extract(String archivePath, String destPath, {bool overwrite = true, String password = ''}) async {
     if (demo) return;
     await client.callMap(
@@ -194,30 +197,81 @@ class DsmService {
       method: 'start',
       version: 2,
       params: {
-        'path': archivePath,
-        'dest_path': destPath,
+        'file_path': archivePath,
+        'dest_folder_path': destPath,
         'overwrite': overwrite,
+        // 保留包内目录结构，避免解压后文件全部平铺到目标目录。
+        'keep_dir': true,
         if (password.isNotEmpty) 'password': password,
       },
     );
   }
 
-  /// 将多个路径压缩为一个文件。format: zip / tar / gzip / 7z（取决于 DSM 支持）。
-  Future<void> compress(List<String> paths, String destPath, String filename, {String format = 'zip', int level = 6, String password = ''}) async {
+  /// 将多个路径压缩为一个文件。format: zip / 7z（DSM 文件站只提供这两种）。
+  ///
+  /// 压缩接口的参数名是 `path`（JSON 数组）+ `dest_file_path`（含文件名的完整目标路径），
+  /// 早先用的 `paths` / `dest_path` + `filename` 会让 DSM 回 101（参数错误）。
+  /// [level] 为空时不传，让 DSM 用自己的默认级别（各版本取值枚举不统一，传错也会 101）。
+  Future<void> compress(
+    List<String> paths,
+    String destPath,
+    String filename, {
+    String format = 'zip',
+    String? level,
+    String password = '',
+  }) async {
     if (demo) return;
+    final cleanDest = destPath.replaceAll(RegExp(r'/+$'), '');
+    final destFilePath = '$cleanDest/$filename';
     await client.callMap(
       api: 'SYNO.FileStation.Compress',
       method: 'start',
       version: 3,
       params: {
-        'paths': paths,
-        'dest_path': destPath,
-        'filename': filename,
+        'path': paths,
+        'dest_file_path': destFilePath,
         'format': format,
-        'level': level,
+        if (level != null && level.isNotEmpty) 'level': level,
         if (password.isNotEmpty) 'password': password,
       },
     );
+  }
+
+  /// 查找 DSM 为视频预生成的兼容转码版本（Photos / 旧版 Video Station 产物）。
+  ///
+  /// 通常由套件生成在 `@eaDir/<视频名>/SYNOPHOTO_FILM_*.mp4`。
+  /// DSM 7.2.2 起群晖已取消服务端实时转码，只剩这类预生成文件可用；
+  /// 找不到时返回空列表，由调用方提示改用 Jellyfin / Emby。
+  Future<List<FileEntry>> transcodedVersions(String videoPath) async {
+    if (demo || videoPath.isEmpty) return const [];
+    final slash = videoPath.lastIndexOf('/');
+    if (slash <= 0) return const [];
+    final dir = videoPath.substring(0, slash);
+    final name = videoPath.substring(slash + 1);
+    final probeDirs = <String>{'$dir/@eaDir/$name', '$dir/@eaDir'};
+    final result = <FileEntry>[];
+    for (final probe in probeDirs) {
+      try {
+        final entries = await files(probe);
+        for (final e in entries) {
+          if (e.isDir) continue;
+          final lower = e.name.toLowerCase();
+          // SYNOPHOTO_FILM_H264_MP4.mp4 / SYNOPHOTO_FILM_M.mp4 等。
+          if (lower.startsWith('synophoto_film') && ['mp4', 'm4v'].contains(e.extension)) {
+            if (!result.any((r) => r.path == e.path)) result.add(e);
+          }
+        }
+      } catch (_) {
+        // @eaDir 通常默认隐藏，部分 DSM 版本 / 权限下取不到，忽略即可。
+      }
+    }
+    // 高画质档优先（文件名含 _H）。
+    result.sort((a, b) {
+      final ah = a.name.toLowerCase().contains('_h') ? 1 : 0;
+      final bh = b.name.toLowerCase().contains('_h') ? 1 : 0;
+      return bh.compareTo(ah);
+    });
+    return result;
   }
 
   Future<void> delete(List<String> paths) async {
@@ -499,6 +553,113 @@ class DsmService {
       );
     }
   }
+
+  /// 读取 DSM 侧已配置的第三方套件来源（DSM 7「套件中心 → 设置 → 套件来源」）。
+  ///
+  /// 套件来源由 `SYNO.Core.Package.Source` 读写（内部 API，字段名是 `feed` + `name`）。
+  /// 早先误用 `SYNO.Core.Package.Server`——那个接口返回的是「可安装套件目录」，
+  /// 里面没有任何用户配置的来源，所以永远读不到 imnks / synocommunity 这类源。
+  ///
+  /// 该 API 未公开文档，不同 DSM 版本的方法名可能是 list / get / info，
+  /// 字段可能是 feed / url / location，这里按组合逐个尝试，取到第一条就返回。
+  /// 全部失败时返回空列表，调用方继续使用本地保存的自定义来源。
+  Future<List<PackageSource>> configuredPackageSources() async {
+    if (demo) return const [];
+    for (final api in const ['SYNO.Core.Package.Source', 'SYNO.Core.Package.Feed']) {
+      for (final method in const ['list', 'get', 'info']) {
+        try {
+          final data = await client.call(
+            api: api,
+            method: method,
+            version: 1,
+          );
+          final sources = _parsePackageSources(data);
+          if (sources.isNotEmpty) return sources;
+        } on DsmException {
+          // 该 API / 方法不可用时继续尝试下一个组合。
+        }
+      }
+    }
+    return const [];
+  }
+
+  /// 删除 DSM 侧配置的某个第三方套件来源。
+  ///
+  /// 与读取同属内部 API，方法名各版本可能是 delete / remove；逐个尝试。
+  /// 全部失败时抛出最后一个异常，让调用方提示用户（DSM 可能要求管理员权限）。
+  Future<void> deleteConfiguredPackageSource(PackageSource source) async {
+    if (demo) return;
+    DsmException? lastError;
+    for (final api in const ['SYNO.Core.Package.Source', 'SYNO.Core.Package.Feed']) {
+      for (final method in const ['delete', 'remove']) {
+        try {
+          await client.call(
+            api: api,
+            method: method,
+            version: 1,
+            params: {
+              // 不同版本字段名不一：有的按 id 删，有的按 name / feed 删，一并带上。
+              'id': source.id,
+              'name': source.name,
+              'feed': source.url,
+              'url': source.url,
+            },
+          );
+          return;
+        } on DsmException catch (e) {
+          lastError = e;
+        }
+      }
+    }
+    throw lastError ?? const DsmException(-1, '删除套件来源失败：DSM 未提供对应接口');
+  }
+
+  /// 从接口返回中提取「名称 + 地址」形式的来源列表。
+  List<PackageSource> _parsePackageSources(dynamic data) {
+    final result = <PackageSource>[];
+    final seen = <String>{};
+    // 递归查找包含地址字段的对象，兼容 feed / url / location / address 等命名。
+    void walk(dynamic node, String fallbackName) {
+      if (node is List) {
+        for (final item in node) {
+          walk(item, fallbackName);
+        }
+        return;
+      }
+      if (node is! Map) return;
+      final url = _firstString(node, const ['feed', 'Feed', 'url', 'Url', 'URL', 'location', 'address', 'src']);
+      if (url.isNotEmpty && (url.startsWith('http://') || url.startsWith('https://'))) {
+        // 跳过 DSM 内置官方源，只保留第三方源。
+        if (!url.contains('synology.com')) {
+          final rawName = _firstString(node, const ['name', 'Name', 'title', 'label']);
+          final name = rawName.isNotEmpty ? rawName : (Uri.tryParse(url)?.host ?? fallbackName);
+          if (seen.add(url)) {
+            result.add(PackageSource(
+              id: _firstString(node, const ['id', 'Id', 'ID']).isNotEmpty ? _firstString(node, const ['id', 'Id', 'ID']) : url,
+              name: name,
+              url: url,
+              enabled: node['enabled'] != false && node['enable'] != false,
+            ));
+          }
+        }
+      }
+      for (final value in node.values) {
+        if (value is List || value is Map) walk(value, fallbackName);
+      }
+    }
+
+    walk(data, '套件源');
+    return result;
+  }
+
+  String _firstString(Map<dynamic, dynamic> node, List<String> keys) {
+    for (final key in keys) {
+      final value = node[key];
+      if (value is String && value.trim().isNotEmpty) return value.trim();
+    }
+    return '';
+  }
+
   Future<List<PackageVolume>> packageVolumes() async {
     if (demo) return DemoStore.instance.packageVolumes();
     final data = await client.callMap(
@@ -700,13 +861,34 @@ class DsmService {
 
   /// 保存任务配置（重命名 / 修改 cron）。 DSM 不同版本字段略有差异，
   /// 这里把原始配置与要改的字段合并后提交，尽量兼容。
-  Future<void> saveTask(ScheduledTask task, {String? name, String? cron, String? cronType}) async {
+  /// 保存计划任务。
+  ///
+  /// [cron] 传 5 段表达式「分 时 日 月 周」；[repeat] 为重复周期
+  /// （daily / weekly / monthly 等，对应 DSM 的 repeat_* 字段）。
+  /// [owner] 为执行用户（DSM 里的「任务设置 → 执行权限」）。
+  /// 传 null 的字段保持原值不变。
+  Future<void> saveTask(
+    ScheduledTask task, {
+    String? name,
+    String? cron,
+    String? cronType,
+    bool? enabled,
+    String? owner,
+    String? repeat,
+  }) async {
     if (demo) return;
     final config = Map<String, dynamic>.from(task.raw);
     if (name != null) config['name'] = name;
-    if (cron != null || cronType != null) {
+    if (enabled != null) config['enabled'] = enabled;
+    if (owner != null && owner.isNotEmpty) {
+      // DSM 用 owner 存执行用户；部分版本字段名为 user。
+      config['owner'] = owner;
+      config['user'] = owner;
+    }
+    if (cron != null || cronType != null || repeat != null) {
       final schedule = (config['schedule'] as Map?)?.cast<String, dynamic>() ?? <String, dynamic>{};
       if (cronType != null) schedule['type'] = cronType;
+      if (repeat != null && repeat.isNotEmpty) schedule['repeat'] = repeat;
       if (cron != null) {
         final cronMap = (schedule['cron'] as Map?)?.cast<String, dynamic>() ?? <String, dynamic>{};
         // cron 支持 "分 时 日 月 周" 5 段。

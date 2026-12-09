@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 
 import '../dsm/models.dart';
@@ -48,9 +50,11 @@ class FileEntryTile extends StatelessWidget {
   final VoidCallback? onMore;
   final bool showMore;
   final Widget? trailing;
-  /// 图片文件的缩略图地址；为空时显示默认图标。
+  /// 图片 / 视频文件的缩略图地址；为空时显示默认图标。
   final String? thumbnailUrl;
   final Map<String, String> thumbnailHeaders;
+  /// 本地已缓存的截图（视频详情页截下来的 20% 帧），优先于 [thumbnailUrl]。
+  final Uint8List? thumbnailBytes;
 
   const FileEntryTile({
     super.key,
@@ -61,7 +65,27 @@ class FileEntryTile extends StatelessWidget {
     this.trailing,
     this.thumbnailUrl,
     this.thumbnailHeaders = const {},
+    this.thumbnailBytes,
   });
+
+  /// 缩略图优先级：已有封面 / 远端缩略图 > 本地 20% 进度截图 > 类型图标。
+  Widget _buildThumb(FileVisual visual) {
+    final fallback = Icon(visual.icon, size: 21, color: Colors.white);
+    final bytes = thumbnailBytes;
+    final cached = (bytes != null && bytes.isNotEmpty)
+        ? Image.memory(bytes, fit: BoxFit.cover, cacheWidth: 168, errorBuilder: (_, __, ___) => fallback)
+        : fallback;
+    final canUseRemote = entry.kind == FileKind.image || entry.kind == FileKind.video;
+    if (!canUseRemote || thumbnailUrl == null || thumbnailUrl!.isEmpty) return cached;
+    return Image.network(
+      thumbnailUrl!,
+      headers: thumbnailHeaders,
+      fit: BoxFit.cover,
+      cacheWidth: 168,
+      // 有封面就用封面；封面加载失败才退到本地截图，最后才是类型图标。
+      errorBuilder: (_, __, ___) => cached,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -90,15 +114,7 @@ class FileEntryTile extends StatelessWidget {
                 ],
               ),
               clipBehavior: Clip.antiAlias,
-              child: (entry.kind == FileKind.image && thumbnailUrl != null && thumbnailUrl!.isNotEmpty)
-                  ? Image.network(
-                      thumbnailUrl!,
-                      headers: thumbnailHeaders,
-                      fit: BoxFit.cover,
-                      cacheWidth: 168,
-                      errorBuilder: (_, __, ___) => Icon(visual.icon, size: 21, color: Colors.white),
-                    )
-                  : Icon(visual.icon, size: 21, color: Colors.white),
+              child: _buildThumb(visual),
             ),
             const SizedBox(width: 12),
             Expanded(

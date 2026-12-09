@@ -447,6 +447,12 @@ class FileEntry {
   final String owner;
   final bool? isWritable;
 
+  /// 外部来源（如 Navidrome）自带的封面地址；DSM 文件为空。
+  final String coverUrl;
+
+  /// 列表里显示的副标题（歌手 / 专辑）；为空时用 [owner]。
+  final String subtitle;
+
   const FileEntry({
     required this.name,
     required this.path,
@@ -455,6 +461,8 @@ class FileEntry {
     this.mtime,
     this.owner = '',
     this.isWritable,
+    this.coverUrl = '',
+    this.subtitle = '',
   });
 
   String get extension {
@@ -915,6 +923,60 @@ class PhotoSource {
 }
 
 /// 视频来源：DSM 指定文件夹 / Emby / Jellyfin。
+/// 音乐来源类型。
+enum MusicSourceType { none, folder, navidrome }
+
+/// 音乐来源：DSM 文件夹或 Navidrome。
+///
+/// 只有 DSM 文件夹来源能拿到 DSM 文件路径，因此只有它支持创建共享链接；
+/// Navidrome 走的是 Subsonic 协议，路径不归 DSM 管，不提供分享。
+class MusicSource {
+  final MusicSourceType type;
+  final String folderPath;
+  final String serverUrl;
+  final String username;
+  final String password;
+  final bool trustSelfSigned;
+
+  const MusicSource({
+    this.type = MusicSourceType.none,
+    this.folderPath = '',
+    this.serverUrl = '',
+    this.username = '',
+    this.password = '',
+    this.trustSelfSigned = true,
+  });
+
+  bool get configured => type != MusicSourceType.none;
+
+  /// 是否支持创建 DSM 共享链接（需要 DSM 文件路径）。
+  bool get canShare => type == MusicSourceType.folder;
+
+  String get label => switch (type) {
+        MusicSourceType.none => '未配置',
+        MusicSourceType.folder => folderPath.isEmpty ? '音乐目录' : folderPath,
+        MusicSourceType.navidrome => 'Navidrome',
+      };
+
+  Map<String, dynamic> toJson() => {
+        'type': type.name,
+        'folder_path': folderPath,
+        'server_url': serverUrl,
+        'username': username,
+        'password': password,
+        'trust_self_signed': trustSelfSigned,
+      };
+
+  factory MusicSource.fromJson(Map<String, dynamic> json) => MusicSource(
+        type: MusicSourceType.values.firstWhere((e) => e.name == json['type'], orElse: () => MusicSourceType.none),
+        folderPath: _asString(json['folder_path']),
+        serverUrl: _asString(json['server_url']),
+        username: _asString(json['username']),
+        password: _asString(json['password']),
+        trustSelfSigned: json['trust_self_signed'] != false,
+      );
+}
+
 enum VideoSourceType { none, folder, emby, jellyfin }
 
 class VideoSource {

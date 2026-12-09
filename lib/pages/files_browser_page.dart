@@ -1,9 +1,11 @@
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../audio/mini_bar_layout.dart';
 import '../dsm/dsm_client.dart';
 import '../dsm/models.dart';
 import '../state/app_state.dart';
@@ -13,6 +15,8 @@ import '../pages/folder_picker_page.dart';
 import '../pages/photos_page.dart';
 import '../video/media_server_client.dart';
 import '../video/video_player_page.dart';
+import '../video/video_probe.dart';
+import '../video/dsm_transcode_fallback.dart';
 import '../audio/audio_player_page.dart';
 import '../widgets/app_icon_tile.dart';
 import '../widgets/feedback.dart';
@@ -41,6 +45,12 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
   bool _previewMode = false;
   final _searchController = TextEditingController();
 
+  /// 正在探测可播放性的文件路径（用于禁用重复点击）。
+  String? _probingPath;
+
+  /// 视频封面缓存读取结果（同一路径只读一次磁盘）。
+  final Map<String, Future<Uint8List?>> _frameCache = {};
+
   static String _nameOf(String path) {
     if (path.isEmpty || path == '/') return '全部文件';
     final parts = path.split('/').where((e) => e.isNotEmpty).toList();
@@ -50,11 +60,14 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
   @override
   void initState() {
     super.initState();
+    // 进入文件夹后不显示音乐悬浮窗（避免遮挡文件列表操作）。
+    MiniBarLayout.instance.pushFullscreen();
     _load();
   }
 
   @override
   void dispose() {
+    MiniBarLayout.instance.popFullscreen();
     _searchController.dispose();
     super.dispose();
   }
@@ -146,64 +159,132 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
     });
   }
 
-  /// 解压：点击后让用户选择「当前文件夹」或「指定位置」。
+  /// 解压：让用户选目标位置，并确认解压后的文件夹名。
+  ///
+  /// 文件夹名默认取压缩包名（去掉扩展名）；目标目录已存在同名文件夹时，
+  /// 不直接覆盖，而是提示用户改名——避免解压内容混进已有目录。
   /// 三个按钮都放在内容区里等宽竖排，避免 AlertDialog actions 因主题最小尺寸导致大小不一。
   Future<void> _extract(FileEntry entry) async {
+    // 默认文件夹名 = 压缩包名去掉扩展名（多层扩展如 .tar.gz 也一并去掉）。
+    var defaultName = entry.name;
+    final lower = defaultName.toLowerCase();
+    for (final ext in const ['.tar.gz', '.tar.bz2', '.tar.xz', '.tar.zst']) {
+      if (lower.endsWith(ext)) {
+        defaultName = defaultName.substring(0, defaultName.length - ext.length);
+        break;
+      }
+    }
+    if (defaultName == entry.name) {
+      final dot = defaultName.lastIndexOf('.');
+      if (dot > 0) defaultName = defaultName.substring(0, dot);
+    }
+
+    String dest = _path;
+    final nameController = TextEditingController(text: defaultName);
+    final nameFocus = FocusNode();
+    // 在 await 之前取出 service，避免跨异步使用 BuildContext。
+    final service = context.read<AppState>().service!;
+    // 目标目录里已有的同名条目名（用于冲突提示）。
+    Set<String> existingNames = const {};
+    try {
+      final siblings = await service.files(dest);
+      existingNames = siblings.map((e) => e.name.toLowerCase()).toSet();
+    } catch (_) {
+      // 读不到目录内容时不阻断流程，解压时由 DSM 报错。
+    }
+    if (!mounted) {
+      nameController.dispose();
+      nameFocus.dispose();
+      return;
+    }
+
     final choice = await showDialog<String>(
       context: context,
       builder: (ctx) {
         final c = ctx.colors;
-        return AlertDialog(
-          title: Text('解压「${entry.name}」', style: ctx.texts.titleMedium),
-          content: SizedBox(
-            width: 280,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text('请选择解压后的目标位置。', style: ctx.texts.bodySmall?.copyWith(color: c.textTertiary)),
-                const SizedBox(height: 16),
-                FilledButton.icon(
-                  style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(44)),
-                  onPressed: () => Navigator.pop(ctx, 'current'),
-                  icon: const Icon(Icons.folder_open_rounded, size: 18),
-                  label: const Text('解压到当前文件夹'),
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final current = nameController.text.trim();
+            final conflict = current.isNotEmpty && existingNames.contains(current.toLowerCase());
+            return AlertDialog(
+              title: Text('解压「${entry.name}」', style: ctx.texts.titleMedium),
+              content: SizedBox(
+                width: 300,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text('请选择解压后的目标位置。', style: ctx.texts.bodySmall?.copyWith(color: c.textTertiary)),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: nameController,
+                      focusNode: nameFocus,
+                      decoration: InputDecoration(
+                        labelText: '解压后的文件夹名',
+                        hintText: defaultName,
+                        errorText: conflict ? '「$current」已存在，请换个名称' : null,
+                      ),
+                      onChanged: (_) => setDialogState(() {}),
+                    ),
+                    const SizedBox(height: 16),
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(44)),
+                      // 名称为空或与已有目录冲突时不允许继续。
+                      onPressed: (current.isEmpty || conflict) ? null : () => Navigator.pop(ctx, 'current'),
+                      icon: const Icon(Icons.folder_open_rounded, size: 18),
+                      label: const Text('解压到当前文件夹'),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(44)),
+                      onPressed: (current.isEmpty || conflict) ? null : () => Navigator.pop(ctx, 'pick'),
+                      icon: const Icon(Icons.drive_folder_upload_outlined, size: 18),
+                      label: const Text('选择其他位置'),
+                    ),
+                    const SizedBox(height: 8),
+                    TextButton(
+                      style: TextButton.styleFrom(minimumSize: const Size.fromHeight(44)),
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('取消'),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 8),
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(44)),
-                  onPressed: () => Navigator.pop(ctx, 'pick'),
-                  icon: const Icon(Icons.drive_folder_upload_outlined, size: 18),
-                  label: const Text('选择其他位置'),
-                ),
-                const SizedBox(height: 8),
-                TextButton(
-                  style: TextButton.styleFrom(minimumSize: const Size.fromHeight(44)),
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text('取消'),
-                ),
-              ],
-            ),
-          ),
-          contentPadding: const EdgeInsets.fromLTRB(22, 18, 22, 20),
+              ),
+              contentPadding: const EdgeInsets.fromLTRB(22, 18, 22, 20),
+            );
+          },
         );
       },
     );
-    if (choice == null) return;
-    if (!mounted) return;
-    String dest;
-    if (choice == 'current') {
-      dest = _path;
-    } else {
+    final folderName = nameController.text.trim();
+    nameController.dispose();
+    nameFocus.dispose();
+    if (choice == null || !mounted) return;
+    if (choice == 'pick') {
       // 从当前目录开始选择，返回键在起点直接退出。
       final picked = await Navigator.of(context).push<String>(appRoute(FolderPickerPage(initialPath: _path, title: '选择解压位置')));
       if (picked == null) return;
       dest = picked;
-    }
-    await _perform(() async {
-      await context.read<AppState>().service!.extract(entry.path, dest, overwrite: true);
+      // 换了目标目录，之前查的同名列表作废，需要重新确认一次。
+      try {
+        final siblings = await service.files(dest);
+        if (siblings.any((e) => e.name.toLowerCase() == folderName.toLowerCase())) {
+          if (!mounted) return;
+          showErrorToast(context, '「$folderName」已存在，请重新选择位置或更改名称');
+          return;
+        }
+      } catch (_) {
+        // 读不到就交给 DSM 报错。
+      }
       if (!mounted) return;
-      showToast(context, '已解压到 $dest');
+    }
+    final target = dest.endsWith('/') ? '$dest$folderName' : '$dest/$folderName';
+    await _perform(() async {
+      // 先建出目标文件夹，再解压到里面：DSM 的 Extract 不会自动创建目录。
+      await service.createFolder(dest, folderName);
+      await service.extract(entry.path, target, overwrite: true);
+      if (!mounted) return;
+      showToast(context, '已解压到 $target');
       await _load();
     });
   }
@@ -387,20 +468,66 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
     _showFileActions(entry);
   }
 
-  void _openVideo(FileEntry entry) {
-    final service = context.read<AppState>().service;
-    if (service == null) return;
-    final item = VideoItem(
-      id: entry.path,
-      name: entry.name,
-      streamUrl: service.downloadUri(entry.path, open: true).toString(),
-      path: entry.path,
-      size: entry.size,
-    );
-    Navigator.of(context).push(appRoute(VideoPlayerPage(item: item)));
-  }
+  VideoItem _videoItemOf(FileEntry entry, dynamic service) => VideoItem(
+        id: entry.path,
+        name: entry.name,
+        streamUrl: service.downloadUri(entry.path, open: true).toString(),
+        path: entry.path,
+        size: entry.size,
+      );
 
-  void _openAudio(FileEntry entry) {
+  /// 视频封面：详情页截下来的 20% 帧（本地缓存）优先，其次 DSM 缩略图，都没有就回落类型图标。
+  Future<Uint8List?> _frameOf(FileEntry entry) => _frameCache.putIfAbsent(
+        entry.path,
+        () => VideoProbe.readCache(VideoItem(
+          id: entry.path,
+          name: entry.name,
+          streamUrl: '',
+          path: entry.path,
+          size: entry.size,
+        )),
+      );
+
+  /// 视频封面读不到时的回落图标（与其它文件类型的图标风格保持一致）。
+  Widget _videoIcon(FileEntry e, dynamic c) => Center(
+        child: Icon(visualFor(e.kind, extension: e.extension).icon, size: 34, color: c.primary),
+      );
+
+  /// 进入播放页前先探测能否播放：未下载完成、格式不支持、文件损坏都会在这里被拦下，
+  /// 只提示不进去，避免用户看到黑屏或报错。
+  Future<void> _openVideo(FileEntry entry) async {
+    final service = context.read<AppState>().service;
+    if (service == null || _probingPath != null) return;
+    final item = _videoItemOf(entry, service);
+    setState(() => _probingPath = entry.path);
+    showToast(context, '正在检查视频…', icon: Icons.hourglass_empty_rounded);
+    final outcome = await VideoProbe.check(item);
+    if (!mounted) return;
+    setState(() => _probingPath = null);
+    VideoItem resolved = item;
+    if (!outcome.playable) {
+      // DSM 7.2.2+ 无服务端转码：尝试 Photos / 旧版 Video Station 预生成的版本。
+      final fallback = await DsmTranscodeFallback.findPlayable(item, service);
+      if (!mounted) return;
+      if (fallback != null) {
+        resolved = fallback;
+        showToast(context, '已使用 DSM 预生成的兼容版本（画质可能较低）');
+      } else {
+        ScaffoldMessenger.of(context).clearSnackBars();
+        await DsmTranscodeFallback.explain(context);
+        return;
+      }
+    }
+    ScaffoldMessenger.of(context).clearSnackBars();
+    // 选集 = 当前目录里的全部视频，顺序沿用列表排序。
+    final videos = _visible.where((e) => !e.isDir && e.kind == FileKind.video).toList();
+    final index = videos.indexWhere((e) => e.path == entry.path);
+    await Navigator.of(context).push(appRoute(VideoPlayerPage(
+      item: resolved,
+      episodes: videos.map((e) => _videoItemOf(e, service)).toList(),
+      initialIndex: index < 0 ? 0 : index,
+    )));
+  }  void _openAudio(FileEntry entry) {
     final tracks = _visible.where((e) => !e.isDir && e.kind == FileKind.audio).toList();
     if (tracks.isEmpty) return;
     final index = tracks.indexWhere((e) => e.path == entry.path);
@@ -671,9 +798,12 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
               itemCount: entries.length > 400 ? 400 : entries.length,
               itemBuilder: (context, i) {
                 final e = entries[i];
-                final thumbUri = e.kind == FileKind.image ? service?.thumbnailUri(e.path, size: 'small') : null;
-                return GestureDetector(
-                  onTap: () => _open(e),
+                final isVideo = e.kind == FileKind.video;
+                final thumbUri = e.kind == FileKind.image || isVideo
+                    ? service?.thumbnailUri(e.path, size: 'small')
+                    : null;
+                final thumb = GestureDetector(
+                  onTap: _probingPath == e.path ? null : () => _open(e),
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(14),
                     child: Container(
@@ -682,8 +812,22 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
                         children: [
                           Expanded(
                             child: thumbUri != null
-                                ? Image.network(thumbUri.toString(), headers: thumbHeaders, fit: BoxFit.cover, width: double.infinity, cacheWidth: 360,
-                                    errorBuilder: (_, __, ___) => Icon(visualFor(e.kind, extension: e.extension).icon, size: 34, color: c.textTertiary))
+                                ? (isVideo
+                                    ? FutureBuilder<Uint8List?>(
+                                        future: _frameOf(e),
+                                        builder: (context, snap) {
+                                          final bytes = snap.data;
+                                          final cached = (bytes != null && bytes.isNotEmpty)
+                                              ? Image.memory(bytes, fit: BoxFit.cover, width: double.infinity, cacheWidth: 360,
+                                                  errorBuilder: (_, __, ___) => _videoIcon(e, c))
+                                              : _videoIcon(e, c);
+                                          // 有 DSM 封面优先，加载失败才用本地 20% 截图，最后才是默认图标。
+                                          return Image.network(thumbUri.toString(), headers: thumbHeaders, fit: BoxFit.cover, width: double.infinity, cacheWidth: 360,
+                                              errorBuilder: (_, __, ___) => cached);
+                                        },
+                                      )
+                                    : Image.network(thumbUri.toString(), headers: thumbHeaders, fit: BoxFit.cover, width: double.infinity, cacheWidth: 360,
+                                        errorBuilder: (_, __, ___) => Icon(visualFor(e.kind, extension: e.extension).icon, size: 34, color: c.textTertiary)))
                                 : Center(child: Icon(visualFor(e.kind, extension: e.extension).icon, size: 34, color: e.kind == FileKind.image ? c.textTertiary : c.primary)),
                           ),
                           Padding(
@@ -695,6 +839,7 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
                     ),
                   ),
                 );
+                return thumb;
               },
             )
           else
@@ -704,15 +849,30 @@ class _FilesBrowserPageState extends State<FilesBrowserPage> {
                 children: [
                   for (var i = 0; i < entries.length && i < 400; i++) ...[
                     if (i > 0) Divider(height: 1, indent: 68, color: c.border.withValues(alpha: 0.55)),
-                    FileEntryTile(
-                      entry: entries[i],
-                      onTap: () => _open(entries[i]),
-                      onMore: () => _showFileActions(entries[i]),
-                      showMore: false,
-                      thumbnailUrl: entries[i].kind == FileKind.image ? service?.thumbnailUri(entries[i].path, size: 'small').toString() : null,
-                      thumbnailHeaders: thumbHeaders,
-                      trailing: Icon(Icons.chevron_right_rounded, size: 17, color: c.textTertiary.withValues(alpha: 0.7)),
-                    ),
+                    if (entries[i].kind == FileKind.video)
+                      FutureBuilder<Uint8List?>(
+                        future: _frameOf(entries[i]),
+                        builder: (context, snap) => FileEntryTile(
+                          entry: entries[i],
+                          onTap: _probingPath == entries[i].path ? null : () => _open(entries[i]),
+                          onMore: () => _showFileActions(entries[i]),
+                          showMore: false,
+                          thumbnailUrl: service?.thumbnailUri(entries[i].path, size: 'small').toString(),
+                          thumbnailHeaders: thumbHeaders,
+                          thumbnailBytes: snap.data,
+                          trailing: Icon(Icons.chevron_right_rounded, size: 17, color: c.textTertiary.withValues(alpha: 0.7)),
+                        ),
+                      )
+                    else
+                      FileEntryTile(
+                        entry: entries[i],
+                        onTap: () => _open(entries[i]),
+                        onMore: () => _showFileActions(entries[i]),
+                        showMore: false,
+                        thumbnailUrl: entries[i].kind == FileKind.image ? service?.thumbnailUri(entries[i].path, size: 'small').toString() : null,
+                        thumbnailHeaders: thumbHeaders,
+                        trailing: Icon(Icons.chevron_right_rounded, size: 17, color: c.textTertiary.withValues(alpha: 0.7)),
+                      ),
                   ],
                 ],
               ),

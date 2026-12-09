@@ -4,8 +4,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';import 'package:file_picker/file_picker.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -15,6 +14,7 @@ import 'package:provider/provider.dart';
 
 import '../dsm/dsm_client.dart';
 import '../dsm/models.dart';
+import '../audio/mini_bar_layout.dart';
 import '../photos/immich_client.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
@@ -818,11 +818,14 @@ class _PhotoViewerPageState extends State<PhotoViewerPage> {
   @override
   void initState() {
     super.initState();
+    // 全屏查看图片时隐藏音乐悬浮窗。
+    MiniBarLayout.instance.pushFullscreen();
     if (item.path.isNotEmpty) _loadInfo();
   }
 
   @override
   void dispose() {
+    MiniBarLayout.instance.popFullscreen();
     _pageController.dispose();
     super.dispose();
   }
@@ -1276,7 +1279,7 @@ Future<PhotoSource?> openImmichLinkDialog(BuildContext context, PhotoSource curr
       initialUrl: current.immichUrl,
       initialKey: current.immichKey,
       initialTrust: current.trustSelfSigned,
-      onTest: (url, key, trust) async {
+      onTest: (url, key, trust, {String extra = ''}) async {
         final client = ImmichClient(url: url, apiKey: key, trustSelfSigned: trust);
         try {
           await client.testConnection();

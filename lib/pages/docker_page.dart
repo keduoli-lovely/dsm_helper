@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -759,6 +760,12 @@ class DockerIconWidget extends StatefulWidget {
 class _DockerIconState extends State<DockerIconWidget> {
   String? _url;
 
+  /// 图片加载失败后的重试次数。
+  /// CDN（jsDelivr 等）偶发不可达，失败一次就永久停在默认图标体验很差。
+  int _retries = 0;
+  static const _maxRetries = 2;
+  Timer? _retryTimer;
+
   @override
   void initState() {
     super.initState();
@@ -769,9 +776,17 @@ class _DockerIconState extends State<DockerIconWidget> {
   void didUpdateWidget(DockerIconWidget old) {
     super.didUpdateWidget(old);
     if (old.name != widget.name || old.image != widget.image || old.ports != widget.ports) {
+      _retryTimer?.cancel();
+      _retries = 0;
       _url = null;
       _resolve();
     }
+  }
+
+  @override
+  void dispose() {
+    _retryTimer?.cancel();
+    super.dispose();
   }
 
   Future<void> _resolve() async {
@@ -793,6 +808,24 @@ class _DockerIconState extends State<DockerIconWidget> {
     if (url != null && mounted) setState(() => _url = url);
   }
 
+  /// 图片加载失败：稍后换掉 URL 再试，避免命中失败缓存。
+  void _scheduleRetry() {
+    if (_retries >= _maxRetries) return;
+    _retries++;
+    _retryTimer?.cancel();
+    _retryTimer = Timer(Duration(milliseconds: 600 * _retries), () {
+      if (!mounted) return;
+      final url = _url;
+      if (url == null || url.startsWith('/')) return;
+      // 附加扰动参数，绕开 Image.network 对失败结果的缓存。
+      final uri = Uri.tryParse(url);
+      if (uri == null) return;
+      setState(() {
+        _url = uri.replace(queryParameters: {...uri.queryParameters, '_r': '$_retries'}).toString();
+      });
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
@@ -801,7 +834,17 @@ class _DockerIconState extends State<DockerIconWidget> {
     if (url == null || url.isEmpty) return fallback;
     final image = url.startsWith('/')
         ? Image.file(File(url), width: 24, height: 24, fit: BoxFit.contain, errorBuilder: (_, __, ___) => fallback)
-        : Image.network(url, width: 24, height: 24, fit: BoxFit.contain, cacheWidth: 96, errorBuilder: (_, __, ___) => fallback);
+        : Image.network(
+            url,
+            width: 24,
+            height: 24,
+            fit: BoxFit.contain,
+            cacheWidth: 96,
+            errorBuilder: (_, __, ___) {
+              _scheduleRetry();
+              return fallback;
+            },
+          );
     return ClipRRect(borderRadius: BorderRadius.circular(6), child: image);
   }
 }

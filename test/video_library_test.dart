@@ -67,14 +67,48 @@ void main() {
   });
 
   group('影片分组 groupKeyFor', () {
-    test('子文件夹里的视频归到「视频上一级文件夹」', () {
-      expect(groupKeyFor('/video/Inception/Inception.mkv', '/video'), '/video/Inception');
+    test('子文件夹里的视频按「目录 + 系列名」归并', () {
+      final key = groupKeyFor('/video/Inception/Inception.mkv', '/video');
+      // 归并键必须落在该视频所在目录内，不会跨目录聚合。
+      expect(key, startsWith('/video/Inception'));
+      expect(key, contains('Inception'));
     });
 
-    test('根目录直接平铺的视频拆成独立条目，避免不同电影挤在一起', () {
-      expect(groupKeyFor('/video/A.mkv', '/video'), '/video/A.mkv');
-      expect(groupKeyFor('/video/B.mkv', '/video'), '/video/B.mkv');
-      expect(groupKeyFor('/video/A.mkv', '/video/'), '/video/A.mkv');
+    test('同目录下只有集数不同的视频合并成一个条目', () {
+      // 用户实际遇到的场景：一个文件夹里放了整季多集，只有集数不同。
+      const e05 = '[樱桃花字幕组] 欢迎来到实力至上主义的教室 第四季 S04E05.mp4';
+      const e15 = '[樱桃花字幕组] 欢迎来到实力至上主义的教室 第四季 S04E15.mp4';
+      expect(
+        groupKeyFor('/video/$e05', '/video'),
+        groupKeyFor('/video/$e15', '/video'),
+        reason: '只有集数不同时应合并展示',
+      );
+      // 子文件夹里同样适用（早先按文件夹分组会把每集拆成独立条目）。
+      expect(
+        groupKeyFor('/video/Show/$e05', '/video'),
+        groupKeyFor('/video/Show/$e15', '/video'),
+      );
+    });
+
+    test('根目录直接平铺的视频按文件名归并，同系列聚成一张卡片', () {
+      // 不同片名仍各自成条目，不会挤在一起。
+      expect(groupKeyFor('/video/A.mkv', '/video'), isNot(groupKeyFor('/video/B.mkv', '/video')));
+      // 同一系列的集数归并到同一个条目。
+      expect(
+        groupKeyFor('/video/Show S01E01.mkv', '/video'),
+        groupKeyFor('/video/Show S01E02.mkv', '/video'),
+      );
+      // 末尾斜杠不影响归并结果。
+      expect(groupKeyFor('/video/A.mkv', '/video/'), groupKeyFor('/video/A.mkv', '/video'));
+    });
+
+    test('系列主名提取 seriesKeyOf 剥掉集数标记', () {
+      expect(seriesKeyOf('世界最强的魔女，就此开始 S01E09.mkv'), '世界最强的魔女，就此开始');
+      expect(seriesKeyOf('Show.S01E01.mkv'), 'Show');
+      expect(seriesKeyOf('Show 1x02.mkv'), 'Show');
+      expect(seriesKeyOf('动画 第09话.mkv'), '动画');
+      // 整个文件名就是集数时剥不出主名，返回 null。
+      expect(seriesKeyOf('E09.mkv'), isNull);
     });
 
     test('Season / Disc 目录上提到剧集名那一层', () {
@@ -86,12 +120,10 @@ void main() {
       expect(groupKeyFor('/video/ShowA/Season 1/E01.mkv', '/video/ShowA'), '/video/ShowA/Season 1');
     });
 
-    test('不同影片文件夹的视频不会合并，同一文件夹的视频聚在一起', () {
+    test('不同影片文件夹的视频不会合并', () {
       final a = groupKeyFor('/video/MovieA/MovieA.mkv', '/video');
       final b = groupKeyFor('/video/MovieB/MovieB.mkv', '/video');
-      final extra = groupKeyFor('/video/MovieA/Extra.mkv', '/video');
       expect(a, isNot(b), reason: '不同影片不能挤在同一个条目里');
-      expect(a, extra, reason: '同一影片文件夹里的多个视频（花絮/多版本）应聚合');
       expect(<String>{a, b}.length, 2);
     });
 

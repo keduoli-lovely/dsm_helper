@@ -3,17 +3,22 @@ import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 
 /// 连接测试回调：返回 null 表示成功，返回字符串表示失败原因。
-typedef ServerLinkTester = Future<String?> Function(String url, String key, bool trustSelfSigned);
+///
+/// [extra] 是可选的第三个字段值（如 Navidrome 的用户名）；未启用额外字段时为空。
+typedef ServerLinkTester = Future<String?> Function(String url, String key, bool trustSelfSigned, {String extra});
 
 /// 服务器接入弹窗的返回值。
 class ServerLinkResult {
   final String url;
   final String key;
   final bool trustSelfSigned;
-  const ServerLinkResult({required this.url, required this.key, required this.trustSelfSigned});
+
+  /// 可选的额外字段值（如用户名）。
+  final String extra;
+  const ServerLinkResult({required this.url, required this.key, required this.trustSelfSigned, this.extra = ''});
 }
 
-/// 统一风格的「接入外部服务」弹窗（Immich / Emby / Jellyfin 等共用）。
+/// 统一风格的「接入外部服务」弹窗（Immich / Emby / Jellyfin / Navidrome 等共用）。
 ///
 /// 只负责 UI 与表单状态；连接测试的具体实现由 [onTest] 注入，
 /// 保存后如何处理由调用方决定（相册写入 PhotoSource、视频写入 VideoSource）。
@@ -29,6 +34,14 @@ class ServerLinkDialog extends StatefulWidget {
   final bool initialTrust;
   final ServerLinkTester? onTest;
 
+  /// 可选的额外输入框（留空则不显示），用于 Navidrome 的用户名等场景。
+  final String? extraFieldLabel;
+  final String? extraFieldHint;
+  final String initialExtra;
+
+  /// 密钥输入框的标签（默认沿用 hint 作为占位）。
+  final String? keyLabel;
+
   const ServerLinkDialog({
     super.key,
     required this.title,
@@ -41,6 +54,10 @@ class ServerLinkDialog extends StatefulWidget {
     this.initialKey = '',
     this.initialTrust = true,
     this.onTest,
+    this.extraFieldLabel,
+    this.extraFieldHint,
+    this.initialExtra = '',
+    this.keyLabel,
   });
 
   @override
@@ -50,6 +67,7 @@ class ServerLinkDialog extends StatefulWidget {
 class _ServerLinkDialogState extends State<ServerLinkDialog> {
   late final TextEditingController _url = TextEditingController(text: widget.initialUrl);
   late final TextEditingController _key = TextEditingController(text: widget.initialKey);
+  late final TextEditingController _extra = TextEditingController(text: widget.initialExtra);
   late bool _trust = widget.initialTrust;
   bool _testing = false;
   String? _error;
@@ -59,6 +77,7 @@ class _ServerLinkDialogState extends State<ServerLinkDialog> {
   void dispose() {
     _url.dispose();
     _key.dispose();
+    _extra.dispose();
     super.dispose();
   }
 
@@ -79,7 +98,7 @@ class _ServerLinkDialogState extends State<ServerLinkDialog> {
       _ok = null;
     });
     try {
-      final err = await widget.onTest?.call(url, _key.text.trim(), _trust);
+      final err = await widget.onTest?.call(url, _key.text.trim(), _trust, extra: _extra.text.trim());
       if (!mounted) return;
       setState(() {
         _error = err;
@@ -103,7 +122,12 @@ class _ServerLinkDialogState extends State<ServerLinkDialog> {
       });
       return;
     }
-    Navigator.pop(context, ServerLinkResult(url: url, key: _key.text.trim(), trustSelfSigned: _trust));
+    Navigator.pop(context, ServerLinkResult(
+      url: url,
+      key: _key.text.trim(),
+      trustSelfSigned: _trust,
+      extra: _extra.text.trim(),
+    ));
   }
 
   @override
@@ -124,12 +148,27 @@ class _ServerLinkDialogState extends State<ServerLinkDialog> {
                 autocorrect: false,
                 decoration: InputDecoration(hintText: widget.urlHint),
               ),
+              // 可选的额外输入框（用户名等），未配置时不渲染。
+              if (widget.extraFieldLabel != null) ...[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _extra,
+                  autocorrect: false,
+                  decoration: InputDecoration(
+                    labelText: widget.extraFieldLabel,
+                    hintText: widget.extraFieldHint,
+                  ),
+                ),
+              ],
               const SizedBox(height: 10),
               TextField(
                 controller: _key,
                 obscureText: true,
                 autocorrect: false,
-                decoration: InputDecoration(hintText: widget.keyHint),
+                decoration: InputDecoration(
+                  labelText: widget.keyLabel,
+                  hintText: widget.keyHint,
+                ),
               ),
               const SizedBox(height: 4),
               // 测试连接固定放在输入项下方左侧，两个入口位置一致。

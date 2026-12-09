@@ -153,20 +153,71 @@ bool isSeasonFolder(String name) {
   return RegExp(r'^(season\s*\d+|s\d{1,2}|specials?|extras?|disc\s*\d+|cd\d+|第\s*\d+\s*季|卷\s*\d+)$').hasMatch(n);
 }
 
+/// 扁平目录里按文件名归并的分组键分隔符（不会出现在真实路径里）。
+const String kFlatGroupSeparator = '\u0000';
+
+/// 从文件名里剥掉「集数标记」，得到同一系列共用的主名。
+///
+/// NAS 上把所有视频平铺在一个文件夹时（没有按影片名建子文件夹），
+/// 「世界最强的魔女，就此开始 S01E09.mkv」和「S01E10.mkv」应该归成一张卡片，
+/// 而不是每个文件一张。剥掉集数后剩下的就是系列主名。
+String? seriesKeyOf(String fileName) {
+  var s = stem(fileName);
+  // S01E09 / s1e9 / S01.E09 / S01-E09
+  s = s.replaceAll(RegExp(r'[\s._-]*[sS]\d{1,2}[\s._-]*[eE]\d{1,3}\b'), '');
+  // 1x09 这类季集写法
+  s = s.replaceAll(RegExp(r'[\s._-]+\d{1,2}[xX]\d{1,3}\b'), '');
+  // 第09集 / 第 9 话 / 第9话
+  s = s.replaceAll(RegExp(r'第\s*\d+\s*[集话话期]'), '');
+  // E09 / EP09 / EP.09 单独出现（前面有分隔符）
+  s = s.replaceAll(RegExp(r'[\s._-]+(?:EP?\.?\s*)?\d{1,3}\s*$', caseSensitive: false), '');
+  // 尾部纯数字序号，如「片名 09」「片名-09」
+  s = s.replaceAll(RegExp(r'[\s._-]+\d{1,3}\s*$'), '');
+  s = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+  s = s.replaceAll(RegExp(r'^[\s\-–—_]+|[\s\-–—_]+$'), '');
+  if (s.isEmpty) return null;
+  // 整个文件名本身就是一个集数标记（如「E09.mkv」「第09话.mkv」）：
+  // 剥不出片名，交给调用方各自成条目，避免把不同剧集的错误聚在一起。
+  if (RegExp(r'^(?:[sS]\d{1,2}[\s._-]*)?[eE][pP]?\.?\s*\d{1,3}$').hasMatch(s)) return null;
+  if (RegExp(r'^\d{1,2}[xX]\d{1,3}$').hasMatch(s)) return null;
+  if (RegExp(r'^第\s*\d+\s*[集话话期]$').hasMatch(s)) return null;
+  return s;
+}
+
 /// 计算一个视频归属的「条目 key」。
 ///
-/// - 视频直接位于所选根目录时：每个视频各自成为一个条目（否则不同电影会挤在一起）。
-/// - 位于子文件夹时：以该文件夹为条目（即用户说的「视频上一级文件夹」）。
+/// 归并规则：**同一目录内**，文件名只有集数不同的视频归成一张卡片
+/// （如「S04E05」与「S04E15」）；其余情况以「视频上一级文件夹」为条目。
+///
+/// - 视频直接位于所选根目录时：按「目录 + 系列名」归并，否则不同电影会挤在一起。
+/// - 位于子文件夹时：同样按「目录 + 系列名」归并——一个文件夹里放了整季多集时，
+///   早先按文件夹分组会把每集都拆成独立条目（用户看到的「29 个文件夹各 1 个视频」）。
 /// - Season / Disc 之类目录：上提到剧集名那一层，让整部剧聚合成一张卡片。
+///
+/// 剥不出系列主名（整个文件名就是集数，如「E09.mkv」）时退回按目录分组，
+/// 避免把不同剧集错聚在一起。
 String groupKeyFor(String videoPath, String root) {
   final r = normalizeRoot(root);
   final parent = parentOf(videoPath);
-  if (parent == r) return videoPath;
+  // Season / Disc 目录：上提到剧集名那一层。
   if (isSeasonFolder(basename(parent))) {
     final grand = parentOf(parent);
     if (grand != r && grand != '/') return grand;
   }
-  return parent;
+  // 同一目录内按系列主名归并；剥不出主名时以该目录为条目。
+  final series = seriesKeyOf(basename(videoPath));
+  if (series == null) return parent;
+  return '$parent$kFlatGroupSeparator$series';
+}
+
+/// 分组键是否为「扁平目录按文件名归并」得到的（而非某个真实文件夹路径）。
+bool isFlatGroupKey(String key) => key.contains(kFlatGroupSeparator);
+
+/// 扁平分组键里的目录部分与系列主名。
+(String dir, String series) splitFlatGroupKey(String key) {
+  final i = key.indexOf(kFlatGroupSeparator);
+  if (i < 0) return (key, basename(key));
+  return (key.substring(0, i), key.substring(i + kFlatGroupSeparator.length));
 }
 
 /// 刮削封面的优先级分数；<= 0 表示不适合做封面。
@@ -393,23 +444,25 @@ class VideoLibraryScanner {
     for (final group in groups.values) {
       final vids = [...group.videos]..sort((a, b) => naturalCompare(a.name, b.name));
       if (vids.isEmpty) continue;
-      final primary = vids.first;
-      // 根目录下直接平铺的视频：拆成独立条目，不共用该目录的刮削附件。
-      final split = group.key == primary.path;
-      // 刮削附件统一从「条目所在文件夹」取（季目录会被上提到剧集名那一层）。
-      final sidecarImages = split ? const <FileEntry>[] : (dirImages[group.key] ?? const <FileEntry>[]);
-      final sidecarNfos = split ? const <FileEntry>[] : (dirNfos[group.key] ?? const <FileEntry>[]);
+      // 归并键带目录前缀时是「同目录按系列名归并」，此时条目名取系列主名，
+      // 刮削附件仍从该目录取（同一目录里的封面 / nfo 对整组都适用）。
+      final flat = isFlatGroupKey(group.key);
+      final sidecarDir = flat ? splitFlatGroupKey(group.key).$1 : group.key;
+      final sidecarImages = dirImages[sidecarDir] ?? const <FileEntry>[];
+      final sidecarNfos = dirNfos[sidecarDir] ?? const <FileEntry>[];
 
-      final rawName = split ? stem(primary.name) : basename(group.key);
+      final rawName = flat ? splitFlatGroupKey(group.key).$2 : basename(group.key);
       final title = cleanMediaTitle(rawName);
       final year = extractYear(rawName);
       final poster = pickPoster(sidecarImages, vids);
       final backdrop = pickBackdrop(sidecarImages);
       final nfo = sidecarNfos.isEmpty ? null : pickNfo(sidecarNfos, rawName, vids);
 
+      // 封面优先级：同文件夹内的图片（刮削海报 / 同名图）> 视频截图 > 默认占位。
+      // 两者都拿不到时 posterUrl 留空，UI 会回落到截帧与占位图标。
       final posterUrl = poster != null
           ? (service.thumbnailUri(poster.path, size: 'large')?.toString() ?? '')
-          : (service.thumbnailUri(primary.path, size: 'large')?.toString() ?? '');
+          : '';
       final backdropUrl = backdrop == null ? null : service.thumbnailUri(backdrop.path, size: 'large')?.toString();
 
       final items = vids
@@ -433,7 +486,7 @@ class VideoLibraryScanner {
       result.add(VideoCollection(
         id: group.key,
         name: title.isEmpty ? rawName : title,
-        folderPath: split ? parentOf(primary.path) : group.key,
+        folderPath: sidecarDir,
         posterUrl: posterUrl,
         posterPath: poster?.path,
         backdropUrl: (backdropUrl == null || backdropUrl.isEmpty) ? null : backdropUrl,

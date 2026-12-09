@@ -23,6 +23,7 @@ class AppState extends ChangeNotifier {
   static const _kActiveTool = 'active_download_tool_v2';
   static const _kPhotoSource = 'photo_source_v2';
   static const _kVideoSource = 'video_source_v1';
+  static const _kMusicSource = 'music_source_v1';
   static const _kHiddenQuick = 'hidden_quick_entries_v1';
   static const _kCatalogCommunity = 'catalog_community_v1';
   static const _kDockerIcons = 'docker_icons_v1';
@@ -58,6 +59,7 @@ class AppState extends ChangeNotifier {
   String? activeToolId;
   PhotoSource photoSource = const PhotoSource();
   VideoSource videoSource = const VideoSource();
+  MusicSource musicSource = const MusicSource();
   final Set<String> hiddenQuickEntries = {};
   bool catalogIncludeCommunity = true;
   final Map<String, String> dockerIcons = {};
@@ -151,6 +153,12 @@ class AppState extends ChangeNotifier {
     if (rawVideo != null && rawVideo.isNotEmpty) {
       try {
         videoSource = VideoSource.fromJson((jsonDecode(rawVideo) as Map).cast<String, dynamic>());
+      } catch (_) {}
+    }
+    final rawMusic = _prefs.getString(_kMusicSource);
+    if (rawMusic != null && rawMusic.isNotEmpty) {
+      try {
+        musicSource = MusicSource.fromJson((jsonDecode(rawMusic) as Map).cast<String, dynamic>());
       } catch (_) {}
     }
     hiddenQuickEntries.addAll(_prefs.getStringList(_kHiddenQuick) ?? const []);
@@ -574,6 +582,19 @@ class AppState extends ChangeNotifier {
   Future<void> setVideoSource(VideoSource source) async {
     videoSource = source;
     await _prefs.setString(_kVideoSource, jsonEncode(source.toJson()));
+    notifyListeners();
+  }
+
+  Future<void> setMusicSource(MusicSource source) async {
+    musicSource = source;
+    await _prefs.setString(_kMusicSource, jsonEncode(source.toJson()));
+    // Navidrome 常跑在自签名 HTTPS 上，预置信任该主机。
+    if (source.type == MusicSourceType.navidrome && source.trustSelfSigned) {
+      final uri = Uri.tryParse(source.serverUrl);
+      if (uri != null && uri.host.isNotEmpty) {
+        TrustedHttpOverrides.extraTrustedHosts.add(uri.host);
+      }
+    }
     notifyListeners();
   }
 

@@ -37,12 +37,24 @@ const _cdnHosts = [
 ];
 
 /// 名称候选：immich_server -> [immich_server, immich]，用于前缀共享图标。
+///
+/// 同时剥掉尾部的实例序号（searxng-1 -> searxng、jellyfin_2 -> jellyfin），
+/// 否则带序号的容器名在 CDN 上永远匹配不到图标。
 List<String> nameCandidates(String name) {
-  final cleaned = name.toLowerCase().trim().split(':').first;
+  var cleaned = name.toLowerCase().trim().split(':').first;
+  // 先去掉 registry 前缀（ghcr.io/immich-app/immich-server -> immich-server）。
+  final slash = cleaned.lastIndexOf('/');
+  if (slash >= 0) cleaned = cleaned.substring(slash + 1);
   final result = <String>[cleaned];
-  final parts = cleaned.split(RegExp(r'[_\-.]+')).where((e) => e.isNotEmpty).toList();
-  for (var i = 1; i < parts.length; i++) {
-    result.add(parts.sublist(0, i).join('-'));
+  // 去掉尾部序号（-1 / _2 / .3）。
+  final noSeq = cleaned.replaceFirst(RegExp(r'[_\-.]+\d{1,3}$'), '');
+  if (noSeq.isNotEmpty && noSeq != cleaned) result.add(noSeq);
+  // 逐级前缀：immich_server -> immich。
+  for (final base in [cleaned, noSeq]) {
+    final parts = base.split(RegExp(r'[_\-.]+')).where((e) => e.isNotEmpty).toList();
+    for (var i = 1; i < parts.length; i++) {
+      result.add(parts.sublist(0, i).join('-'));
+    }
   }
   return result.where((e) => e.isNotEmpty).toSet().toList();
 }
@@ -99,12 +111,16 @@ const _iconPaths = <String>[
 ];
 
 /// 端口图标候选（常见命名与后缀，含多级目录）。
+///
+/// http 与 https 都试：不少容器只监听 https，只试 http 会全部探测失败。
 List<String> faviconCandidates(String host, String ports) {
   final candidates = <String>[];
   for (final port in parsePorts(ports).take(3)) {
-    final base = 'http://$host:$port';
-    for (final path in _iconPaths) {
-      candidates.add('$base$path');
+    for (final scheme in const ['http', 'https']) {
+      final base = '$scheme://$host:$port';
+      for (final path in _iconPaths) {
+        candidates.add('$base$path');
+      }
     }
   }
   return candidates;
@@ -268,12 +284,14 @@ class DockerIconStore {
       }
       // 2.1 HTML / manifest 里声明的图标（Vite、Next.js 等常见情况）。
       for (final port in parsePorts(ports).take(2)) {
-        final base = 'http://$host:$port';
-        final declared = [...await _iconsFromHtml(base), ...await _iconsFromManifest(base)];
-        final declaredHit = await _firstHit(declared);
-        if (declaredHit != null) {
-          await _save(source, declaredHit);
-          return declaredHit;
+        for (final scheme in const ['http', 'https']) {
+          final base = '$scheme://$host:$port';
+          final declared = [...await _iconsFromHtml(base), ...await _iconsFromManifest(base)];
+          final declaredHit = await _firstHit(declared);
+          if (declaredHit != null) {
+            await _save(source, declaredHit);
+            return declaredHit;
+          }
         }
       }
     }

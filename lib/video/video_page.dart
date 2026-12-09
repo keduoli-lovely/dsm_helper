@@ -13,6 +13,7 @@ import '../widgets/surfaces.dart';
 import '../widgets/ui_kit.dart';
 import 'media_server_client.dart';
 import 'video_collection_page.dart';
+import 'video_frame_icon.dart';
 import 'video_library.dart';
 
 /// 视频入口页：DSM 指定文件夹 / Emby / Jellyfin，布局与相册页一致。
@@ -437,14 +438,15 @@ class _CollectionTile extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  collection.hasPoster
+                  collection.posterUrl.isNotEmpty
                       ? Image.network(
                           collection.posterUrl,
                           fit: BoxFit.cover,
                           cacheWidth: 360,
-                          errorBuilder: (_, __, ___) => _placeholder(context),
+                          // 没有可用封面时，用第一集 20% 处的画面当封面。
+                          errorBuilder: (_, __, ___) => _frameIcon(context),
                         )
-                      : _placeholder(context),
+                      : _frameIcon(context),
                   Positioned.fill(
                     child: DecoratedBox(
                       decoration: BoxDecoration(
@@ -493,6 +495,14 @@ class _CollectionTile extends StatelessWidget {
     );
   }
 
+  /// 无封面时用第一集 20% 处的画面当封面，实在截不到才用默认占位。
+  Widget _frameIcon(BuildContext context) => VideoFrameIcon(
+        item: collection.primary,
+        remoteUrl: '', // 远端封面已经试过且失败了
+        fallback: _placeholder(context),
+        captureWidth: 360,
+      );
+
   Widget _placeholder(BuildContext context) {
     final gradient = unifiedAccentColors(context, const [Color(0xFF6C7BFF), Color(0xFF3D4DB0)]);
     final initial = collection.name.trim().isEmpty ? '' : collection.name.trim().substring(0, 1).toUpperCase();
@@ -533,7 +543,7 @@ Future<VideoSource?> openMediaServerLinkDialog(
       initialUrl: current.serverUrl,
       initialKey: current.apiKey,
       initialTrust: current.trustSelfSigned,
-      onTest: (url, key, trust) async {
+      onTest: (url, key, trust, {String extra = ''}) async {
         final client = MediaServerClient(baseUrl: url, apiKey: key, trustSelfSigned: trust);
         try {
           // 能取到媒体列表即视为连接正常（库为空也算连通）。

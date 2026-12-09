@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 
+import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 
 /// 依次浮现的入场动画，让首页像原生 App 一样有层次。
@@ -262,7 +264,9 @@ class SettingRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
-    final color = iconColor ?? c.primary;
+    // 统一配色开启时，所有图标色跟随主题色。
+    final unify = Provider.of<AppState>(context, listen: false).unifyAccent;
+    final color = unify ? c.primary : (iconColor ?? c.primary);
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(16),
@@ -339,6 +343,16 @@ Route<T> appRoute<T>(Widget page) {
         ),
       );
     },
+  );
+}
+
+/// 无过场动画的页面路由：用于「同一播放页切换码率/选集」，
+/// 避免看起来像重新打开了一个视频。
+Route<T> noAnimRoute<T>(Widget page) {
+  return PageRouteBuilder<T>(
+    transitionDuration: Duration.zero,
+    reverseTransitionDuration: Duration.zero,
+    pageBuilder: (_, __, ___) => page,
   );
 }
 

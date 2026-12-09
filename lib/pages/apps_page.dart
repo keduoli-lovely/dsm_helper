@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -34,6 +36,59 @@ class _AppsPageState extends State<AppsPage> {
   bool _refreshing = false;
   bool _catalogLoading = false;
   String? _catalogError;
+
+  /// DSM 侧已配置的第三方套件来源（只读展示，不参与本地增删）。
+  List<PackageSource> _remoteSources = [];
+  bool _remoteSourcesLoading = false;
+
+  /// DSM 侧来源正在删除中（避免重复点击）。
+  bool _remoteSourcesBusy = false;
+
+  /// 删除 DSM 侧已配置的第三方来源，删完重新读取列表。
+  Future<void> _deleteRemoteSource(PackageSource source) async {
+    // 在 await 之前取出 service，避免跨异步使用 BuildContext。
+    final service = context.read<AppState>().service;
+    if (service == null) return;
+    final ok = await showConfirm(
+      context,
+      title: '删除套件来源「${source.name}」？',
+      message: '将从 DSM 的套件中心移除该来源（${source.url}）。已安装的套件不受影响。',
+      confirmText: '删除',
+      danger: true,
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _remoteSourcesBusy = true);
+    try {
+      await service.deleteConfiguredPackageSource(source);
+      if (!mounted) return;
+      showToast(context, '已删除「${source.name}」');
+      await _loadRemoteSources();
+    } on DsmException catch (e) {
+      if (!mounted) return;
+      showErrorToast(context, e.message);
+    } catch (e) {
+      if (!mounted) return;
+      showErrorToast(context, '删除失败：$e');
+    } finally {
+      if (mounted) setState(() => _remoteSourcesBusy = false);
+    }
+  }
+
+  /// 读取 DSM 已配置的第三方来源；失败时保持为空，不影响本地来源。
+  Future<void> _loadRemoteSources() async {
+    final service = context.read<AppState>().service;
+    if (service == null || _remoteSourcesLoading) return;
+    setState(() => _remoteSourcesLoading = true);
+    try {
+      final list = await service.configuredPackageSources();
+      if (!mounted) return;
+      setState(() => _remoteSources = list);
+    } catch (_) {
+      // 接口不可用时静默忽略，仅展示本地来源。
+    } finally {
+      if (mounted) setState(() => _remoteSourcesLoading = false);
+    }
+  }
 
   @override
   void initState() {
@@ -140,6 +195,8 @@ class _AppsPageState extends State<AppsPage> {
   }
   /// 套件来源管理：展示、新增、编辑、删除自定义套件源。
   void _showSourceSettings() {
+    // 打开时同步一次 DSM 侧已配置的第三方来源（如 imnks / synocommunity）。
+    unawaited(_loadRemoteSources());
     // 注意：这里是点击回调（非 build 阶段），必须用 read / Consumer，
     // 直接用 context.watch 会抛 “Tried to listen ... outside of the widget tree”。
     showAppSheet(
@@ -153,17 +210,11 @@ class _AppsPageState extends State<AppsPage> {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                SoftCard(
-                  shadow: false,
-                  color: c.surfaceAlt,
-                  child: const InfoRow(label: 'DSM 官方源', value: 'SYNO.Core.Package.Server（内置）'),
-                ),
-                const SizedBox(height: 10),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   dense: true,
                   title: Text('加载社区套件源', style: ctx.texts.titleSmall),
-                  subtitle: Text('合并第三方套件目录；关闭后只显示官方套件',
+                  subtitle: Text('合并第三方套件目录中的社区套件',
                       style: ctx.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5)),
                   value: state.catalogIncludeCommunity,
                   onChanged: (v) async {
@@ -172,6 +223,59 @@ class _AppsPageState extends State<AppsPage> {
                     await _loadCatalog();
                   },
                 ),
+                const SizedBox(height: 12),
+                // DSM 侧已配置的第三方来源（只读，来自 DSM 套件中心设置）。
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text('DSM 已配置的来源', style: ctx.texts.titleSmall),
+                    if (_remoteSourcesLoading)
+                      const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                if (_remoteSources.isEmpty && !_remoteSourcesLoading)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: Text(_remoteSourcesLoading ? '' : '未读取到 DSM 侧配置的第三方来源',
+                        textAlign: TextAlign.center,
+                        style: ctx.texts.labelSmall?.copyWith(color: c.textTertiary)),
+                  )
+                else
+                  for (final source in _remoteSources)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: SoftCard(
+                        shadow: false,
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        child: Row(
+                          children: [
+                            Icon(Icons.cloud_queue_rounded, size: 18, color: c.primary),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(source.name, style: ctx.texts.bodyMedium?.copyWith(fontSize: 13), maxLines: 1, overflow: TextOverflow.ellipsis),
+                                  Text(source.url, style: ctx.texts.labelSmall?.copyWith(color: c.textTertiary, fontSize: 10.5), maxLines: 1, overflow: TextOverflow.ellipsis),
+                                ],
+                              ),
+                            ),
+                            Text(source.enabled ? '已启用' : '已停用',
+                                style: ctx.texts.labelSmall?.copyWith(color: source.enabled ? c.primary : c.textTertiary, fontSize: 10.5)),
+                            const SizedBox(width: 4),
+                            IconButton(
+                              icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                              color: c.danger,
+                              tooltip: '从 DSM 删除该来源',
+                              onPressed: _remoteSourcesBusy
+                                  ? null
+                                  : () => _deleteRemoteSource(source),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                 const SizedBox(height: 12),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1055,6 +1159,49 @@ class _PackageIcon extends StatefulWidget {
 
 class _PackageIconState extends State<_PackageIcon> {
   int _index = 0;
+  /// 全部候选地址都失败后的重试次数。
+  /// 首屏进入时会话 Cookie 可能尚未就绪，首轮请求会全部 401；
+  /// 不重试的话图标会一直停在占位图，直到滚动产生新组件才正常。
+  int _retries = 0;
+  static const _maxRetries = 3;
+  Timer? _retryTimer;
+
+  /// 重试计数：拼进 URL 查询参数，用于绕开 Image.network 对失败结果的缓存。
+  int _retrySeed = 0;
+
+  @override
+  void dispose() {
+    _retryTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(covariant _PackageIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 候选地址变化（如会话就绪后补上地址）时从头再试。
+    if (oldWidget.urls.join('|') != widget.urls.join('|')) {
+      _retryTimer?.cancel();
+      _index = 0;
+      _retries = 0;
+      _retrySeed = 0;
+    }
+  }
+
+  void _scheduleRetry() {
+    if (_retries >= _maxRetries) return;
+    _retries++;
+    _retryTimer?.cancel();
+    _retryTimer = Timer(Duration(milliseconds: 400 * _retries), () {
+      if (mounted) {
+        // 重试必须换掉 URL：Image.network 对同一地址会复用缓存里的失败结果，
+        // 不加扰动参数的话重试形同虚设（表现为「图标要等很久或一直出不来」）。
+        setState(() {
+          _index = 0;
+          _retrySeed++;
+        });
+      }
+    });
+  }
 
   Widget _fallback() {
     final label = (widget.label ?? '').trim();
@@ -1081,8 +1228,10 @@ class _PackageIconState extends State<_PackageIcon> {
   Widget build(BuildContext context) {
     if (widget.urls.isEmpty) return _fallback();
     final index = _index.clamp(0, widget.urls.length - 1);
-    final url = widget.urls[index];
-    final isLocal = widget.localPrefix != null && widget.localPrefix!.isNotEmpty && url.startsWith(widget.localPrefix!);
+    final rawUrl = widget.urls[index];
+    final isLocal = widget.localPrefix != null && widget.localPrefix!.isNotEmpty && rawUrl.startsWith(widget.localPrefix!);
+    // 重试时附加扰动参数，避免命中 Image.network 对失败结果的缓存。
+    final url = _retrySeed == 0 ? rawUrl : _withRetrySeed(rawUrl);
     return ClipRRect(
       borderRadius: BorderRadius.circular(widget.radius),
       child: Image.network(
@@ -1098,6 +1247,9 @@ class _PackageIconState extends State<_PackageIcon> {
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (mounted) setState(() => _index = index + 1);
             });
+          } else {
+            // 最后一个候选也失败：延迟后从头重试，覆盖首屏会话未就绪的情况。
+            _scheduleRetry();
           }
           return _fallback();
         },
@@ -1107,6 +1259,16 @@ class _PackageIconState extends State<_PackageIcon> {
         },
       ),
     );
+  }
+
+  /// 给地址附加重试扰动参数（保持原有查询串）。
+  String _withRetrySeed(String raw) {
+    final uri = Uri.tryParse(raw);
+    if (uri == null) return raw;
+    return uri.replace(queryParameters: {
+      ...uri.queryParameters,
+      '_r': '$_retrySeed',
+    }).toString();
   }
 }
 

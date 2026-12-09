@@ -5,10 +5,9 @@ allprojects {
     }
 }
 
+// C 盘空间紧张，所有构建产物统一输出到 D 盘。
 val newBuildDir: Directory =
-    rootProject.layout.buildDirectory
-        .dir("../../build")
-        .get()
+    rootProject.layout.projectDirectory.dir("D:/dsm_build")
 rootProject.layout.buildDirectory.value(newBuildDir)
 
 subprojects {

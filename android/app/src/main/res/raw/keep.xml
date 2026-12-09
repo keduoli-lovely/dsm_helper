@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 通知栏「关闭播放」图标只在运行时按名字（drawable/ic_notif_close）查找，
+     release 构建的资源压缩看不到代码引用会把它删掉，导致通知构建失败：
+     "You must specify an icon resource id to build a CustomAction"。 -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@drawable/ic_notif_close" />

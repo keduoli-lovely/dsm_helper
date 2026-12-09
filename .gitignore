@@ -30,6 +30,8 @@
 .pub-cache/
 .pub/
 /build/
+# Android Gradle 构建报告（本地产物，不入库）。
+android/build/
 
 # Web related
 lib/generated_plugin_registrant.dart
