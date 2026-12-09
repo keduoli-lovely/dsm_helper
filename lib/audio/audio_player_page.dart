@@ -1,9 +1,7 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:http/http.dart' as http;
 import 'package:provider/provider.dart';
 
 import '../dsm/dsm_client.dart';
@@ -15,7 +13,7 @@ import '../widgets/feedback.dart';
 import '../widgets/share_sheet.dart';
 import '../widgets/surfaces.dart';
 import '../widgets/ui_kit.dart';
-import 'metadata_reader.dart';
+import 'lyric_parser.dart';
 import 'music_controller.dart';
 
 /// 音乐播放页：唱机造型 + 进度 + 歌词 + 上一首/下一首 + 分享。
@@ -58,6 +56,12 @@ class _AudioPlayerPageState extends State<AudioPlayerPage> with SingleTickerProv
   /// 轮询播放器真实状态的计时器。
   Timer? _syncTimer;
 
+  /// 歌词列表滚动控制器：随高亮行自动滚动。
+  final ScrollController _lyricScroll = ScrollController();
+
+  /// 上一次滚动到的歌词行，避免每行重复触发动画。
+  int _lastLyricLine = -1;
+
   /// 曲目被「关闭播放」清空后，避免重复触发退出。
   bool _closing = false;
 
@@ -88,6 +92,7 @@ class _AudioPlayerPageState extends State<AudioPlayerPage> with SingleTickerProv
     _music.removeListener(_onMusicChanged);
     _music.setPageOpen(false);
     _spin.dispose();
+    _lyricScroll.dispose();
     // 不停止播放：退出页面后音乐继续，由悬浮按钮控制。
     super.dispose();
   }
@@ -109,11 +114,15 @@ class _AudioPlayerPageState extends State<AudioPlayerPage> with SingleTickerProv
     } else if (!playing && _spin.isAnimating) {
       _spin.stop();
     }
-    // 曲目变了（通知栏切歌 / 播完自动续播）：补齐新曲目的封面与歌词。
+    // 曲目变了（通知栏切歌 / 播完自动续播）：controller 已在 play() 时加载封面，
+    // 这里只做一次兜底（例如进程重建后直接进播放页的情况）。
     final track = _music.track;
     if (track != null && track.path != _extrasForPath) {
-      unawaited(_loadExtras(track));
+      _extrasForPath = track.path;
+      unawaited(_music.ensureExtras(track));
     }
+    // 歌词行变化：把当前行滚动到可见区域。
+    _maybeScrollLyrics();
     setState(() {});
   }
 
@@ -129,8 +138,9 @@ class _AudioPlayerPageState extends State<AudioPlayerPage> with SingleTickerProv
       final current = _music.track;
       if (current != null && current.path == entry.path) {
         // 仅补齐封面与歌词（若此前未读到）。
-        if (_music.coverUrl == null && _music.lyrics == null) {
-          unawaited(_loadExtras(entry));
+        if (_music.coverUrl == null && _music.coverBytes == null && _music.lyrics == null) {
+          _extrasForPath = entry.path;
+          unawaited(_music.ensureExtras(entry));
         }
         return;
       }
@@ -143,8 +153,8 @@ class _AudioPlayerPageState extends State<AudioPlayerPage> with SingleTickerProv
         resolveUrl: _urlOf,
         canShare: _canShare(entry),
       );
-      // 读取同目录下的封面与歌词。
-      unawaited(_loadExtras(entry));
+      // 封面与歌词由 controller 在 play() 中统一加载，这里只记录已处理路径。
+      _extrasForPath = entry.path;
     } finally {
       _starting = false;
     }
@@ -201,82 +211,33 @@ class _AudioPlayerPageState extends State<AudioPlayerPage> with SingleTickerProv
     }
   }
 
-  /// 读取封面与歌词：优先解析音频文件内嵌元数据（ID3/Vorbis/MP4），
-  /// 读不到再退回同目录的 cover 图片与 .lrc 文件。
-  Future<void> _loadExtras(FileEntry entry) async {
-    _extrasForPath = entry.path;
-    final state = context.read<AppState>();
-    final service = state.service;
-    // 条目自带封面（Navidrome 的专辑封面）：直接用，不必再去读文件头与扫目录。
-    if (entry.coverUrl.isNotEmpty) {
-      _music.setExtras(coverUrl: entry.coverUrl);
-      return;
-    }
-    // 其余来源都需要 DSM 文件路径；拿不到就没有封面 / 歌词可读。
-    if (service == null || !entry.path.startsWith('/')) return;
+  /// 歌词行高与可视区高度：用于计算自动滚动位置。
+  static const _lyricItemExtent = 34.0;
+  static const _lyricViewport = 300.0;
 
-    // 1. 尝试读取内嵌歌词/封面（只读文件头 2MB）。
-    final embedded = await AudioMetadataReader.read(
-      uri: service.downloadUri(entry.path, open: true),
-      headers: state.imageHeaders,
-      extension: entry.extension,
+  /// 把当前播放时间所在歌词行滚动到可视区中央。
+  ///
+  /// 用 [lyricScrollOffset] 计算目标偏移，只在行号变化时动画，避免每 500ms
+  /// 的进度轮询都重复滚动。用户手动滑动歌词时同样会被下一拍校正——这是
+  /// 期望行为（当前行优先）。
+  void _maybeScrollLyrics() {
+    if (!_showLyrics || !_lyricScroll.hasClients) return;
+    final lines = parseLyrics(_music.lyrics ?? '');
+    if (lines.isEmpty) return;
+    final active = activeLyricIndex(lines, _music.position);
+    if (active < 0 || active == _lastLyricLine) return;
+    _lastLyricLine = active;
+    final offset = lyricScrollOffset(
+      activeIndex: active,
+      itemCount: lines.length,
+      itemExtent: _lyricItemExtent,
+      viewportHeight: _lyricViewport,
     );
-    // 读取期间可能已经切歌：只把结果写给当前仍在播的这首。
-    if (_music.track?.path != entry.path) return;
-    _music.setExtras(
-      lyrics: embedded.lyrics,
-      coverBytes: embedded.cover,
+    _lyricScroll.animateTo(
+      offset,
+      duration: const Duration(milliseconds: 280),
+      curve: Curves.easeOut,
     );
-    // 内嵌歌词和封面都有就不必再扫目录。
-    if (embedded.lyrics != null && embedded.cover != null) return;
-
-    // 2. 同目录的封面图与歌词文件作为补充。
-    final dir = entry.path.contains('/') ? entry.path.substring(0, entry.path.lastIndexOf('/')) : '';
-    if (dir.isEmpty) return;
-    final base = entry.name.contains('.') ? entry.name.substring(0, entry.name.lastIndexOf('.')) : entry.name;
-    try {
-      final siblings = await service.files(dir);
-      String? cover;
-      String? lyricsPath;
-      for (final f in siblings) {
-        if (f.isDir) continue;
-        final lower = f.name.toLowerCase();
-        // 封面：同目录下的 cover/folder/封面 图片。
-        if (cover == null && (lower.startsWith('cover') || lower.startsWith('folder') || lower.contains('封面'))) {
-          if (const ['jpg', 'jpeg', 'png', 'webp'].contains(f.extension)) cover = f.path;
-        }
-        // 歌词：与歌曲同名的 .lrc，或目录下的 lyrics.lrc。
-        if (lyricsPath == null && lower.endsWith('.lrc') && (lower.startsWith(base.toLowerCase()) || lower == 'lyrics.lrc')) {
-          lyricsPath = f.path;
-        }
-      }
-      final lyrics = embedded.lyrics ?? (lyricsPath == null ? null : await _readText(lyricsPath));
-      // 扫目录 / 读歌词期间可能已切歌或退出页面。
-      if (!mounted || _music.track?.path != entry.path) return;
-      if (cover != null || lyrics != null) {
-        _music.setExtras(
-          coverUrl: embedded.cover == null && cover != null ? service.downloadUri(cover, open: true).toString() : null,
-          lyrics: lyrics,
-        );
-      }
-    } catch (_) {
-      // 读取失败不影响播放。
-    }
-  }
-
-  /// 通过下载接口读取文本内容（歌词）。
-  Future<String?> _readText(String path) async {
-    try {
-      final state = context.read<AppState>();
-      final service = state.service;
-      if (service == null) return null;
-      final uri = service.downloadUri(path, open: true);
-      final response = await http.get(uri, headers: state.imageHeaders);
-      if (response.statusCode >= 400) return null;
-      return utf8.decode(response.bodyBytes, allowMalformed: true);
-    } catch (_) {
-      return null;
-    }
   }
 
   String _fmt(Duration d) {
@@ -306,7 +267,14 @@ class _AudioPlayerPageState extends State<AudioPlayerPage> with SingleTickerProv
                 if (hasLyrics)
                   CircleIconButton(
                     icon: _showLyrics ? Icons.album_rounded : Icons.lyrics_rounded,
-                    onTap: () => setState(() => _showLyrics = !_showLyrics),
+                    onTap: () {
+                      setState(() => _showLyrics = !_showLyrics);
+                      if (_showLyrics) {
+                        // 重新进入歌词视图：强制滚回当前行。
+                        _lastLyricLine = -1;
+                        WidgetsBinding.instance.addPostFrameCallback((_) => _maybeScrollLyrics());
+                      }
+                    },
                     size: 20,
                   ),
                 // 分享需要 DSM 文件路径；Navidrome 等来源拿不到，按钮不显示。
@@ -569,34 +537,43 @@ class _AudioPlayerPageState extends State<AudioPlayerPage> with SingleTickerProv
 
   /// 歌词面板：按当前播放时间高亮对应行。
   Widget _buildLyrics(AppColors c) {
-    final lines = (_music.lyrics ?? '').split('\n').where((l) => l.trim().isNotEmpty).toList();
-    final current = _music.position;
+    // 用统一解析器：毫秒级时间戳 + 按时间升序，高亮与滚动共用同一份结果。
+    final lines = parseLyrics(_music.lyrics ?? '');
+    final active = activeLyricIndex(lines, _music.position);
+    // 首帧 controller 可能还没 attach（_maybeScrollLyrics 会跳过），
+    // 这里在布局完成后补一次滚动；行号去重在 _maybeScrollLyrics 内部完成。
+    if (_showLyrics && active >= 0 && active != _lastLyricLine) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _maybeScrollLyrics());
+    }
+    if (lines.isEmpty) {
+      return SizedBox(
+        height: _lyricViewport,
+        child: Center(
+          child: Text('暂无歌词', style: context.texts.bodySmall?.copyWith(color: c.textTertiary)),
+        ),
+      );
+    }
     return SizedBox(
       // 与唱机底座同为 300 高，切换视图时下方进度条不跳动。
-      height: 300,
+      height: _lyricViewport,
       child: ListView.builder(
+        controller: _lyricScroll,
         itemCount: lines.length,
+        itemExtent: _lyricItemExtent,
+        padding: const EdgeInsets.symmetric(vertical: (_lyricViewport - _lyricItemExtent) / 2),
         itemBuilder: (context, i) {
           final line = lines[i];
-          // 解析 [mm:ss.xx] 时间戳。
-          final match = RegExp(r'\[(\d+):(\d+(?:\.\d+)?)\]').firstMatch(line);
-          final text = line.replaceAll(RegExp(r'\[[^\]]*\]'), '').trim();
-          var active = false;
-          if (match != null) {
-            final sec = int.parse(match.group(1)!) * 60 + double.parse(match.group(2)!);
-            final next = i + 1 < lines.length ? RegExp(r'\[(\d+):(\d+(?:\.\d+)?)\]').firstMatch(lines[i + 1]) : null;
-            final nextSec = next == null ? double.infinity : int.parse(next.group(1)!) * 60 + double.parse(next.group(2)!);
-            active = current.inSeconds >= sec && current.inSeconds < nextSec;
-          }
-          return Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
+          final isActive = i == active;
+          return Center(
             child: Text(
-              text.isEmpty ? line : text,
+              line.text.isEmpty ? '♪' : line.text,
               textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: context.texts.bodyMedium?.copyWith(
-                color: active ? c.primary : c.textTertiary,
-                fontSize: active ? 15 : 13,
-                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                color: isActive ? c.primary : c.textTertiary,
+                fontSize: isActive ? 15 : 13,
+                fontWeight: isActive ? FontWeight.w600 : FontWeight.w400,
               ),
             ),
           );

@@ -11,6 +11,7 @@ import 'audio/audio_player_page.dart';
 import 'audio/mini_bar_layout.dart';
 import 'audio/mini_music_bar.dart';
 import 'audio/music_controller.dart';
+import 'audio/track_extras.dart';
 import 'pages/login_page.dart';
 import 'pages/shell.dart';
 import 'state/app_state.dart';
@@ -50,6 +51,11 @@ Future<void> main() async {
   );
   MusicController.instance.attach(handler);
   final state = await AppState.load();
+  // 曲目封面 / 歌词加载器：闭包读取当前 service 与会话头（登录后才有），
+  // 让通知栏 / 悬浮条切歌时也能拿到内嵌封面，而不必先进播放页。
+  MusicController.instance.setExtrasResolver(
+    (entry) => TrackExtrasResolver(service: state.service, headers: state.imageHeaders).resolve(entry),
+  );
   runApp(ChangeNotifierProvider.value(value: state, child: const DsmHelperApp()));
 }
 

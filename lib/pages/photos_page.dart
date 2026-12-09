@@ -438,8 +438,8 @@ class _PhotosPageState extends State<PhotosPage> {
       subtitle: '选择照片从哪里读取',
       children: [
         _sourceOption(
-          icon: Icons.folder_rounded,
-          colors: const [Color(0xFF6FB6FF), Color(0xFF2F7CFF)],
+          icon: Icons.photo_library_rounded,
+          colors: const [Color(0xFFB59BFF), Color(0xFF8A6BFF)],
           title: 'DSM 文件夹',
           subtitle: state.photoSource.type == PhotoSourceType.folder ? '当前：${state.photoSource.folderPath}' : '从共享文件夹读取图片',
           onTap: () async {
@@ -607,8 +607,8 @@ class _PhotosPageState extends State<PhotosPage> {
         ),
         const SizedBox(height: 24),
         _sourceOption(
-          icon: Icons.folder_rounded,
-          colors: const [Color(0xFF6FB6FF), Color(0xFF2F7CFF)],
+          icon: Icons.photo_library_rounded,
+          colors: const [Color(0xFFB59BFF), Color(0xFF8A6BFF)],
           title: '选择 DSM 文件夹',
           subtitle: '从共享文件夹读取图片，没有 photo 文件夹也可以选别的',
           onTap: () async {

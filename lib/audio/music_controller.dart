@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../dsm/models.dart';
 import 'audio_handler.dart';
+import 'track_extras.dart';
 
 /// 全局音乐播放控制器。
 ///
@@ -31,12 +32,25 @@ class MusicController extends ChangeNotifier {
   Duration _duration = Duration.zero;
   String? _error;
 
-  /// 同目录下的封面图与歌词（由页面读取后写入）。
+  /// 同目录下的封面图与歌词（由曲目信息加载器写入）。
   String? _coverUrl;
   String? _lyrics;
 
   /// 音频文件内嵌的封面（优先级高于同目录图片文件）。
   Uint8List? _coverBytes;
+
+  /// 曲目信息加载器：从来源读取内嵌封面 / 同目录封面 / 歌词。
+  ///
+  /// 由 AppState 注入（需要 service 与会话头），不依赖任何页面，
+  /// 因此通知栏 / 悬浮条切歌时也能加载并发布新曲目的封面。
+  Future<TrackExtras> Function(FileEntry entry)? _extrasResolver;
+
+  void setExtrasResolver(Future<TrackExtras> Function(FileEntry entry) resolver) {
+    _extrasResolver = resolver;
+  }
+
+  /// 当前曲目已经触发过信息加载的标识，避免同一次播放重复读取。
+  String _extrasRequestedFor = '';
 
   /// 有多少个视频页面正在暂停音乐（详情页 → 播放页可能同时存在）。
   /// 用计数而非布尔值，避免内层页面退出时提前恢复音乐。
@@ -224,6 +238,10 @@ class MusicController extends ChangeNotifier {
     }
     _lyrics = null;
     _coverBytes = null;
+    // 切歌 / 首次播放都要主动加载新曲目的封面与歌词。这一步不再放在播放页，
+    // 否则通知栏、悬浮条切歌（播放页不在前台）时封面永远不会更新。
+    _extrasRequestedFor = '';
+    unawaited(_requestExtras(entry));
     notifyListeners();
     _syncQueue();
     if (handler == null) {
@@ -292,6 +310,36 @@ class MusicController extends ChangeNotifier {
   /// 当前曲目播完：有下一首就自动续播。
   Future<void> onTrackCompleted() async {
     if (hasNext) await next();
+  }
+
+  /// 读取当前曲目的封面与歌词，并发布到通知栏 / 悬浮条。
+  ///
+  /// 由 [play] 在切歌时自动调用；播放页也复用它，不再自己读文件。
+  Future<void> _requestExtras(FileEntry entry) async {
+    if (_extrasRequestedFor == entry.path) return;
+    _extrasRequestedFor = entry.path;
+    final resolver = _extrasResolver;
+    if (resolver == null) return;
+    try {
+      final extras = await resolver(entry);
+      // 读取期间可能已经切歌：只把结果写给仍在播放的这首。
+      if (_track?.path != entry.path || extras.isEmpty) return;
+      applyExtras(extras);
+    } catch (_) {
+      // 读取失败不影响播放，保留占位封面。
+    }
+  }
+
+  /// 播放页重进 / 补加载时显式调用（无加载器时静默跳过）。
+  Future<void> ensureExtras(FileEntry entry) => _requestExtras(entry);
+
+  /// 把读到的封面与歌词写入状态并发布到通知栏。
+  void applyExtras(TrackExtras extras) {
+    setExtras(
+      coverUrl: extras.coverUrl,
+      lyrics: extras.lyrics,
+      coverBytes: extras.coverBytes,
+    );
   }
 
   /// 写入同目录读取到的封面与歌词。

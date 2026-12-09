@@ -161,7 +161,13 @@ class AppState extends ChangeNotifier {
         musicSource = MusicSource.fromJson((jsonDecode(rawMusic) as Map).cast<String, dynamic>());
       } catch (_) {}
     }
-    hiddenQuickEntries.addAll(_prefs.getStringList(_kHiddenQuick) ?? const []);
+    // 首次安装默认隐藏「下载」与「套件中心」；用户可在首页编辑模式重新勾选。
+    // 已有用户一旦编辑过快捷入口就会写入偏好，这里尊重其选择。
+    if (_prefs.containsKey(_kHiddenQuick)) {
+      hiddenQuickEntries.addAll(_prefs.getStringList(_kHiddenQuick) ?? const []);
+    } else {
+      hiddenQuickEntries.addAll(const ['下载', '套件中心']);
+    }
     catalogIncludeCommunity = _prefs.getBool(_kCatalogCommunity) ?? true;
     final rawIcons = _prefs.getString(_kDockerIcons);
     if (rawIcons != null && rawIcons.isNotEmpty) {

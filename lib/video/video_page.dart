@@ -161,8 +161,8 @@ class _VideoPageState extends State<VideoPage> {
       subtitle: '选择视频从哪里读取',
       children: [
         _sourceOption(
-          icon: Icons.folder_rounded,
-          colors: const [Color(0xFF6FB6FF), Color(0xFF2F7CFF)],
+          icon: Icons.video_library_rounded,
+          colors: const [Color(0xFF6EC6FF), Color(0xFF3F8CFF)],
           title: 'DSM 文件夹',
           subtitle: current.type == VideoSourceType.folder ? '当前：${current.folderPath}' : '递归读取视频并按影片文件夹分组',
           onTap: () {
@@ -323,8 +323,8 @@ class _VideoPageState extends State<VideoPage> {
         ),
         const SizedBox(height: 24),
         _sourceOption(
-          icon: Icons.folder_rounded,
-          colors: const [Color(0xFF6FB6FF), Color(0xFF2F7CFF)],
+          icon: Icons.video_library_rounded,
+          colors: const [Color(0xFF6EC6FF), Color(0xFF3F8CFF)],
           title: '选择 DSM 文件夹',
           subtitle: '选总目录即可，自动向下查找视频',
           onTap: _pickFolder,

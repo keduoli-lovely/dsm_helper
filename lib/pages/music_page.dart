@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../audio/audio_player_page.dart';
+import '../audio/music_controller.dart';
 import '../audio/navidrome_client.dart';
+import '../audio/track_extras.dart';
 import '../dsm/dsm_client.dart';
 import '../dsm/dsm_service.dart';
 import '../dsm/models.dart';
@@ -41,6 +43,12 @@ class _MusicPageState extends State<MusicPage> {
   final _search = TextEditingController();
   int _loadToken = 0;
 
+  /// 列表滚动控制器（定位当前播放曲目用）。
+  final ScrollController _scroll = ScrollController();
+
+  /// 按曲目路径缓存列表缩略图：空值表示"没有封面"，避免滚动时反复读文件头。
+  final Map<String, TrackExtras?> _coverCache = {};
+
   @override
   void initState() {
     super.initState();
@@ -52,6 +60,7 @@ class _MusicPageState extends State<MusicPage> {
   @override
   void dispose() {
     _search.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
@@ -74,6 +83,8 @@ class _MusicPageState extends State<MusicPage> {
     final token = ++_loadToken;
     final state = context.read<AppState>();
     final source = state.musicSource;
+    // 切换/重新加载来源后，旧曲目的封面缓存不再适用。
+    if (!keepExisting) _coverCache.clear();
     setState(() {
       _loading = !keepExisting;
       _refreshing = keepExisting;
@@ -228,7 +239,7 @@ class _MusicPageState extends State<MusicPage> {
       subtitle: '选择音乐从哪里读取',
       children: [
         _sourceOption(
-          icon: Icons.folder_rounded,
+          icon: Icons.music_note_rounded,
           colors: const [Color(0xFFFF9FB6), Color(0xFFFF6E93)],
           title: 'DSM 文件夹',
           subtitle: current.type == MusicSourceType.folder ? '当前：${current.folderPath}' : '递归读取指定目录下的音频',
@@ -403,7 +414,7 @@ class _MusicPageState extends State<MusicPage> {
         ),
         const SizedBox(height: 24),
         _sourceOption(
-          icon: Icons.folder_rounded,
+          icon: Icons.music_note_rounded,
           colors: const [Color(0xFFFF9FB6), Color(0xFFFF6E93)],
           title: '选择 DSM 文件夹',
           subtitle: '选总目录即可，自动向下查找音频',
@@ -450,55 +461,133 @@ class _MusicPageState extends State<MusicPage> {
         ),
       );
     }
-    return ListView.separated(
-      physics: const BouncingScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(20, 4, 20, 100),
-      itemCount: list.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 8),
-      itemBuilder: (context, index) {
-        final e = list[index];
-        return SoftCard(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          radius: 14,
-          onTap: () => _play(index),
-          child: Row(
-            children: [
-              Container(
-                width: 36,
-                height: 36,
-                decoration: BoxDecoration(color: c.primary.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(11)),
-                clipBehavior: Clip.antiAlias,
-                // Navidrome 曲目用专辑封面；DSM 文件没有现成封面时显示音符图标。
-                child: e.coverUrl.isNotEmpty
-                    ? Image.network(
-                        e.coverUrl,
-                        fit: BoxFit.cover,
-                        // 按显示尺寸解码并交给 Flutter 图片缓存，滚动时不重复下载。
-                        cacheWidth: 108,
-                        errorBuilder: (_, __, ___) => Icon(Icons.music_note_rounded, size: 19, color: c.primary),
-                      )
-                    : Icon(Icons.music_note_rounded, size: 19, color: c.primary),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: context.texts.bodyMedium),
-                    // subtitle 为「歌手 · 专辑」，DSM 来源为空。
-                    if (e.subtitle.isNotEmpty) ...[
-                      const SizedBox(height: 2),
-                      Text(e.subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: context.texts.labelSmall?.copyWith(color: c.textTertiary)),
+    final state = context.watch<AppState>();
+    final accent = state.unifyAccent ? state.accentColor : c.primary;
+    return ListenableBuilder(
+      listenable: MusicController.instance,
+      builder: (context, _) {
+        final currentPath = MusicController.instance.track?.path;
+        final currentIndex = currentPath == null ? -1 : list.indexWhere((e) => e.path == currentPath);
+        return Stack(
+          children: [
+            ListView.separated(
+              controller: _scroll,
+              physics: const BouncingScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 100),
+              itemCount: list.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              itemBuilder: (context, index) {
+                final e = list[index];
+                final isCurrent = e.path == currentPath;
+                // DSM 文件的封面嵌在文件头里：滚到可见时才读一次并缓存，避免列表卡顿。
+                if (e.coverUrl.isEmpty && e.path.startsWith('/') && !_coverCache.containsKey(e.path)) {
+                  unawaited(_loadCover(e));
+                }
+                return SoftCard(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  radius: 14,
+                  onTap: () => _play(index),
+                  child: Row(
+                    children: [
+                      _coverThumb(e, c),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              e.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: context.texts.bodyMedium?.copyWith(
+                                    color: isCurrent ? accent : null,
+                                    fontWeight: isCurrent ? FontWeight.w600 : null,
+                                  ),
+                            ),
+                            // subtitle 为「歌手 · 专辑」，DSM 来源为空。
+                            if (e.subtitle.isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              Text(e.subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: context.texts.labelSmall?.copyWith(color: c.textTertiary)),
+                            ],
+                          ],
+                        ),
+                      ),
+                      Icon(Icons.play_circle_outline_rounded, size: 20, color: isCurrent ? accent : c.textTertiary),
                     ],
-                  ],
-                ),
+                  ),
+                );
+              },
+            ),
+            // 定位按钮上移，避开贴底的全局悬浮播放条；未播放（或当前曲目不在列表）时禁用。
+            Positioned(
+              right: 20,
+              bottom: 88,
+              child: FloatingActionButton.small(
+                heroTag: 'music_locate_track',
+                onPressed: currentIndex >= 0 ? () => _scrollToTrack(currentIndex) : null,
+                backgroundColor: currentIndex >= 0 ? accent : c.surface.withValues(alpha: 0.9),
+                foregroundColor: currentIndex >= 0 ? Colors.white : c.textTertiary,
+                child: const Icon(Icons.my_location_rounded, size: 20),
               ),
-              Icon(Icons.play_circle_outline_rounded, size: 20, color: c.textTertiary),
-            ],
-          ),
+            ),
+          ],
         );
       },
     );
+  }
+
+  /// 列表缩略图：内嵌封面 / 专辑封面优先，读不到才用默认音符。
+  Widget _coverThumb(FileEntry e, AppColors c) {
+    Widget child;
+    final extras = _coverCache[e.path];
+    if (e.coverUrl.isNotEmpty) {
+      child = Image.network(
+        e.coverUrl,
+        fit: BoxFit.cover,
+        cacheWidth: 108,
+        errorBuilder: (_, __, ___) => Icon(Icons.music_note_rounded, size: 19, color: c.primary),
+      );
+    } else if (extras?.coverBytes != null && extras!.coverBytes!.isNotEmpty) {
+      child = Image.memory(extras.coverBytes!, fit: BoxFit.cover, gaplessPlayback: true);
+    } else if (extras?.coverUrl != null && extras!.coverUrl!.isNotEmpty) {
+      child = Image.network(
+        extras.coverUrl!,
+        fit: BoxFit.cover,
+        cacheWidth: 108,
+        headers: context.read<AppState>().imageHeaders,
+        errorBuilder: (_, __, ___) => Icon(Icons.music_note_rounded, size: 19, color: c.primary),
+      );
+    } else {
+      child = Icon(Icons.music_note_rounded, size: 19, color: c.primary);
+    }
+    return Container(
+      width: 36,
+      height: 36,
+      decoration: BoxDecoration(color: c.primary.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(11)),
+      clipBehavior: Clip.antiAlias,
+      child: child,
+    );
+  }
+
+  /// 懒加载单首曲目的封面（只读文件头，不读歌词），结果缓存复用。
+  Future<void> _loadCover(FileEntry e) async {
+    // 先占位，避免同一帧内多个可见条目重复发起请求。
+    _coverCache[e.path] = null;
+    final state = context.read<AppState>();
+    final resolver = TrackExtrasResolver(service: state.service, headers: state.imageHeaders);
+    final extras = await resolver.resolveCover(e);
+    if (!mounted) return;
+    setState(() => _coverCache[e.path] = extras);
+  }
+
+  /// 把当前播放曲目滚动到列表中间。
+  void _scrollToTrack(int index) {
+    if (!_scroll.hasClients) return;
+    // 每行 56 高 + 8 间距。
+    const row = 64.0;
+    final viewport = _scroll.position.viewportDimension;
+    final target = (index * row + 28 - viewport / 2).clamp(0.0, _scroll.position.maxScrollExtent);
+    _scroll.animateTo(target, duration: const Duration(milliseconds: 320), curve: Curves.easeOut);
   }
 }
 
