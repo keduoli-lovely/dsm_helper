@@ -18,21 +18,7 @@ import 'media_server_client.dart';
 import 'video_notification.dart';
 import 'video_pip.dart';
 import 'video_probe.dart';
-
-/// 画面比例模式。
-enum VideoFitMode {
-  /// 适应：保持原始宽高比，完整显示（可能留黑边）。
-  contain('适应'),
-
-  /// 填充：保持宽高比，裁掉超出部分铺满屏幕。
-  cover('填充'),
-
-  /// 拉伸：铺满屏幕，不保持宽高比（画面会变形）。
-  fill('拉伸');
-
-  const VideoFitMode(this.label);
-  final String label;
-}
+import 'video_surface_layout.dart';
 
 /// 播放器：播放/暂停、进度拖拽、倍速、全屏与手势操作。
 ///
@@ -526,20 +512,17 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
   /// 屏幕方向是否已锁定。锁定后不再跟随手机旋转。
   bool _locked = false;
 
-  Future<void> _toggleFullscreen() async {
-    await _setFullscreen(!_fullscreen);
-  }
-
   Future<void> _setFullscreen(bool value) async {
     _fullscreen = value;
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     if (_fullscreen) {
-      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
       await SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
     } else {
-      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-      // 退出全屏后回到「跟随传感器」，而不是锁死竖屏；
-      // 之前直接设 portraitUp 会让后续旋转失灵。
-      await SystemChrome.setPreferredOrientations(_locked ? const [DeviceOrientation.portraitUp] : DeviceOrientation.values);
+      // 退出横屏必须「真正切回竖屏」：设 values（跟随传感器）时若设备横着拿，
+      // 系统不会转竖屏，表现为「点顶部没反应/直接退出」。这里强制锁 portraitUp。
+      // 同时清掉锁定，让退出播放页后 AppState 恢复它自己的方向偏好。
+      _locked = false;
+      await SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
     }
     if (mounted) {
       setState(() {});
@@ -964,11 +947,15 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
   @override
   Widget build(BuildContext context) {
     final controller = _controller;
+    // 以实际方向为准：自动旋转进横屏时 _fullscreen 仍为 false，
+    // 若用它做 canPop 会导致系统返回键直接退出播放页而非先切竖屏。
+    final landscape = MediaQuery.orientationOf(context) == Orientation.landscape;
+    final backAction = playerBackAction(landscape: landscape);
     return PopScope(
       // 横屏时返回键先转竖屏，而不是直接退出播放。
-      canPop: !_fullscreen,
+      canPop: backAction == PlayerBackAction.exit,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _fullscreen) {
+        if (!didPop && backAction == PlayerBackAction.toPortrait) {
           unawaited(_setFullscreen(false));
         }
       },
@@ -1067,15 +1054,34 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
   /// - 填充：保持宽高比铺满，超出部分裁掉。
   /// - 拉伸：铺满整个区域，不保持宽高比（画面会变形）。
   Widget _buildVideoSurface(VideoPlayerController controller) {
-    final video = VideoPlayer(controller);
-    switch (_fitMode) {
-      case VideoFitMode.contain:
-        return AspectRatio(aspectRatio: controller.value.aspectRatio, child: video);
-      case VideoFitMode.cover:
-        return SizedBox.expand(child: FittedBox(fit: BoxFit.cover, clipBehavior: Clip.hardEdge, child: video));
-      case VideoFitMode.fill:
-        return SizedBox.expand(child: FittedBox(fit: BoxFit.fill, child: video));
-    }
+    // 关键：VideoPlayer 必须拿到「有确定尺寸的紧约束」才能正常渲染。
+    // 旧实现用 FittedBox 直接包 VideoPlayer，FittedBox 给的是无界约束，
+    // VideoPlayer 在无界约束下尺寸塌成 0 → 画面黑屏（声音照常）。
+    // 现在先算好画面矩形，再用 Positioned.fromRect + SizedBox.expand 给紧约束。
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final box = constraints.biggest;
+        final rect = videoSurfaceRect(
+          mode: _fitMode,
+          aspectRatio: controller.value.aspectRatio,
+          box: box,
+        );
+        // 外层 ClipRect 裁掉 cover 模式超出视口的画面，实现「铺满并裁剪」。
+        return ClipRect(
+          child: SizedBox.fromSize(
+            size: box,
+            child: Stack(
+              children: [
+                Positioned.fromRect(
+                  rect: rect,
+                  child: SizedBox.expand(child: VideoPlayer(controller)),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   Widget _buildTopBar() {
@@ -1100,10 +1106,17 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
             child: Row(
               children: [
                 IconButton(
-                  // 横屏时返回键转竖屏，竖屏时才真正退出播放。
-                  icon: Icon(_fullscreen ? Icons.screen_rotation_alt_rounded : Icons.arrow_back_ios_new_rounded, color: Colors.white),
+                  // 按「实际屏幕方向」决定返回语义，而不是 _fullscreen 标志：
+                  // 自动旋转进入横屏时 _fullscreen 仍为 false，用它会直接退出而非切竖屏。
+                  icon: Icon(
+                    playerBackAction(landscape: MediaQuery.orientationOf(context) == Orientation.landscape) == PlayerBackAction.toPortrait
+                        ? Icons.screen_rotation_alt_rounded
+                        : Icons.arrow_back_ios_new_rounded,
+                    color: Colors.white,
+                  ),
                   onPressed: () {
-                    if (_fullscreen) {
+                    final action = playerBackAction(landscape: MediaQuery.orientationOf(context) == Orientation.landscape);
+                    if (action == PlayerBackAction.toPortrait) {
                       unawaited(_setFullscreen(false));
                     } else {
                       Navigator.of(context).maybePop();
@@ -1326,7 +1339,13 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
                               onPressed: _pickSpeed,
                               child: Text('${_speed}x', style: const TextStyle(color: Colors.white, fontSize: 13)),
                             ),
-                            IconButton(icon: Icon(_fullscreen ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded, color: Colors.white), onPressed: _toggleFullscreen),
+                            IconButton(
+                              icon: Icon(
+                                MediaQuery.orientationOf(context) == Orientation.landscape ? Icons.fullscreen_exit_rounded : Icons.fullscreen_rounded,
+                                color: Colors.white,
+                              ),
+                              onPressed: () => unawaited(_setFullscreen(MediaQuery.orientationOf(context) != Orientation.landscape)),
+                            ),
                           ],
                         ),
                       ],

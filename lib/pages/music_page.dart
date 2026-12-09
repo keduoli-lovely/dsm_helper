@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../audio/audio_player_page.dart';
+import '../audio/cover_cache_store.dart';
 import '../audio/music_controller.dart';
 import '../audio/navidrome_client.dart';
 import '../audio/track_extras.dart';
@@ -20,6 +21,7 @@ import '../widgets/feedback.dart';
 import '../widgets/nav_bar.dart';
 import '../widgets/server_link_dialog.dart';
 import '../widgets/surfaces.dart';
+import '../widgets/source_colors.dart';
 import '../widgets/ui_kit.dart';
 
 /// 音乐入口页：DSM 文件夹 / Navidrome，布局与视频、相册页一致。
@@ -48,6 +50,9 @@ class _MusicPageState extends State<MusicPage> {
 
   /// 按曲目路径缓存列表缩略图：空值表示"没有封面"，避免滚动时反复读文件头。
   final Map<String, TrackExtras?> _coverCache = {};
+
+  /// 封面加载串行队列：一次只读一首，避免滚动时并发读文件头造成卡顿。
+  Future<void> _coverQueue = Future.value();
 
   @override
   void initState() {
@@ -282,6 +287,9 @@ class _MusicPageState extends State<MusicPage> {
     required VoidCallback onTap,
     String? brand,
   }) {
+    // 与相册/视频页一致：统一配色开启时用全局主题色；只能用 read（可能在弹窗回调里调用）。
+    final appState = context.read<AppState>();
+    final effectiveColors = sourceOptionColors(appState.accentColor, colors, unifyAccent: appState.unifyAccent);
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: SoftCard(
@@ -294,9 +302,9 @@ class _MusicPageState extends State<MusicPage> {
               width: 44,
               height: 44,
               decoration: BoxDecoration(
-                gradient: LinearGradient(colors: colors),
+                gradient: LinearGradient(colors: effectiveColors),
                 borderRadius: BorderRadius.circular(14),
-                boxShadow: [BoxShadow(color: colors.last.withValues(alpha: 0.25), blurRadius: 12, offset: const Offset(0, 5))],
+                boxShadow: [BoxShadow(color: effectiveColors.last.withValues(alpha: 0.25), blurRadius: 12, offset: const Offset(0, 5))],
               ),
               // 能取到品牌图标（如 Navidrome 官方图标）就用真实的，取不到再回落到通用图标。
               child: brand != null
@@ -479,9 +487,9 @@ class _MusicPageState extends State<MusicPage> {
               itemBuilder: (context, index) {
                 final e = list[index];
                 final isCurrent = e.path == currentPath;
-                // DSM 文件的封面嵌在文件头里：滚到可见时才读一次并缓存，避免列表卡顿。
+                // DSM 文件的封面嵌在文件头里：滚到可见时才按需加载，避免列表卡顿。
                 if (e.coverUrl.isEmpty && e.path.startsWith('/') && !_coverCache.containsKey(e.path)) {
-                  unawaited(_loadCover(e));
+                  _requestCover(e);
                 }
                 return SoftCard(
                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -569,14 +577,37 @@ class _MusicPageState extends State<MusicPage> {
     );
   }
 
-  /// 懒加载单首曲目的封面（只读文件头，不读歌词），结果缓存复用。
-  Future<void> _loadCover(FileEntry e) async {
-    // 先占位，避免同一帧内多个可见条目重复发起请求。
+  /// 请求加载单首曲目封面：加入串行队列，一次只读一首，降低滚动时的卡顿。
+  ///
+  /// 命中磁盘缓存时直接读取本地字节，不再发 Range 请求读文件头，
+  /// 应用重启后缩略图也能立刻显示。
+  void _requestCover(FileEntry e) {
+    // 先占位，避免同一帧内多个可见条目重复入队。
     _coverCache[e.path] = null;
+    _coverQueue = _coverQueue.then((_) => _loadOneCover(e)).catchError((_) {});
+  }
+
+  Future<void> _loadOneCover(FileEntry e) async {
+    if (!mounted) return;
+    // 切歌/换来源后该曲目已不在当前列表，跳过过期任务。
+    if (!_tracks.any((t) => t.path == e.path)) return;
+
+    // 1. 磁盘缓存：重启后仍可直接显示，零网络开销。
+    final cached = await CoverCacheStore.instance.read(e.path);
+    if (!mounted) return;
+    if (cached != null && cached.isNotEmpty) {
+      setState(() => _coverCache[e.path] = TrackExtras(coverBytes: cached));
+      return;
+    }
+
+    // 2. 未命中：读文件头 / 扫同目录封面（此时队列保证只有一首在加载）。
     final state = context.read<AppState>();
     final resolver = TrackExtrasResolver(service: state.service, headers: state.imageHeaders);
     final extras = await resolver.resolveCover(e);
     if (!mounted) return;
+    if (extras.coverBytes != null && extras.coverBytes!.isNotEmpty) {
+      unawaited(CoverCacheStore.instance.write(e.path, extras.coverBytes!));
+    }
     setState(() => _coverCache[e.path] = extras);
   }
 

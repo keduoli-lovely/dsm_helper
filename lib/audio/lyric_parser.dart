@@ -39,7 +39,26 @@ int activeLyricIndex(List<LyricLine> lines, Duration position) {
   return idx;
 }
 
-/// 让第 [activeIndex] 行居中所需的滚动偏移，结果 clamp 到合法范围。
+/// 取当前播放位置对应的歌词行文本；还没到第一行时返回空串。
+String currentLyricText(List<LyricLine> lines, Duration position) {
+  final idx = activeLyricIndex(lines, position);
+  return idx < 0 ? '' : lines[idx].text.trim();
+}
+
+/// 分享歌词时的文本：有歌名时带上歌名，否则只有歌词本身。
+String lyricShareText({required String song, required String lyric}) {
+  final l = lyric.trim();
+  final s = song.trim();
+  if (l.isEmpty) return s;
+  if (s.isEmpty) return l;
+  return '$s\n$l';
+}
+
+/// 让第 [activeIndex] 行落在可视区正中所需的滚动偏移，clamp 到合法范围。
+///
+/// 歌词列表的上下 padding 为 (viewportHeight - itemExtent)/2，
+/// 因此第 i 行中心到视口中心的距离恰好是 i * itemExtent —— 用它作偏移，
+/// 当前行才会真正居中（旧公式少算了 padding，导致当前行偏下）。
 double lyricScrollOffset({
   required int activeIndex,
   required int itemCount,
@@ -47,7 +66,7 @@ double lyricScrollOffset({
   required double viewportHeight,
 }) {
   if (activeIndex < 0 || itemCount <= 0) return 0.0;
-  final max = (itemCount * itemExtent - viewportHeight).clamp(0.0, double.infinity).toDouble();
-  final target = activeIndex * itemExtent - (viewportHeight - itemExtent) / 2;
-  return target.clamp(0.0, max).toDouble();
+  // 上下 padding 让最后一行也能滚到正中：最大偏移 = (n-1) * itemExtent。
+  final max = ((itemCount - 1) * itemExtent).clamp(0.0, double.infinity).toDouble();
+  return (activeIndex * itemExtent).clamp(0.0, max);
 }

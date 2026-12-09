@@ -185,7 +185,19 @@ class DetailHeader extends StatelessWidget {
   final List<Widget> actions;
   final bool showBack;
   final VoidCallback? onBack;
-  const DetailHeader({super.key, required this.title, this.subtitle, this.actions = const [], this.showBack = true, this.onBack});
+
+  /// 可选的自定义标题 widget（如歌词跑马灯）；提供时优先于 [title] 文本。
+  final Widget? titleWidget;
+
+  const DetailHeader({
+    super.key,
+    required this.title,
+    this.subtitle,
+    this.actions = const [],
+    this.showBack = true,
+    this.onBack,
+    this.titleWidget,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -204,7 +216,10 @@ class DetailHeader extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(title, style: context.texts.headlineSmall, maxLines: 1, overflow: TextOverflow.ellipsis),
+                if (titleWidget != null)
+                  SizedBox(height: 30, child: titleWidget!)
+                else
+                  Text(title, style: context.texts.headlineSmall, maxLines: 1, overflow: TextOverflow.ellipsis),
                 if (subtitle != null)
                   Text(subtitle!, style: context.texts.bodySmall?.copyWith(color: c.textTertiary), maxLines: 1, overflow: TextOverflow.ellipsis),
               ],

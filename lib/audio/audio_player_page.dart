@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import 'package:share_plus/share_plus.dart';
 
 import '../dsm/dsm_client.dart';
 import '../dsm/models.dart';
@@ -10,6 +11,7 @@ import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_icon_tile.dart';
 import '../widgets/feedback.dart';
+import '../widgets/marquee_text.dart';
 import '../widgets/share_sheet.dart';
 import '../widgets/surfaces.dart';
 import '../widgets/ui_kit.dart';
@@ -211,6 +213,36 @@ class _AudioPlayerPageState extends State<AudioPlayerPage> with SingleTickerProv
     }
   }
 
+  /// 唱机 / 歌词视图互切。进入歌词时强制滚回当前播放行。
+  void _toggleView() {
+    setState(() => _showLyrics = !_showLyrics);
+    if (_showLyrics) {
+      _lastLyricLine = -1;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _maybeScrollLyrics());
+    }
+  }
+
+  /// 长按某一行歌词：记住文本并弹出复制/分享菜单。
+  void _onLyricLongPress(String text) {
+    if (text.isEmpty || text == '♪') return;
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _LyricActionsSheet(
+        text: text,
+        song: _music.track?.name ?? '',
+        onCopy: () async {
+          await Clipboard.setData(ClipboardData(text: text));
+          if (mounted) showToast(context, '歌词已复制');
+        },
+        onShare: () {
+          final song = _music.track?.name ?? '';
+          unawaited(SharePlus.instance.share(ShareParams(text: lyricShareText(song: song, lyric: text), subject: song.isEmpty ? null : song)));
+        },
+      ),
+    );
+  }
+
   /// 歌词行高与可视区高度：用于计算自动滚动位置。
   static const _lyricItemExtent = 34.0;
   static const _lyricViewport = 300.0;
@@ -255,26 +287,31 @@ class _AudioPlayerPageState extends State<AudioPlayerPage> with SingleTickerProv
         ? (_music.position.inMilliseconds / _music.duration.inMilliseconds).clamp(0.0, 1.0)
         : 0.0;
     final hasLyrics = (_music.lyrics ?? '').trim().isNotEmpty;
+    // 顶部标题栏显示「当前播放的一行歌词」：限制在 Expanded 宽度内，
+    // 歌词过长时用跑马灯滚动；没有歌词/还没到第一行时回退显示歌曲名。
+    final lyricLines = hasLyrics ? parseLyrics(_music.lyrics ?? '') : const <LyricLine>[];
+    final currentLyric = currentLyricText(lyricLines, _music.position);
     return Scaffold(
       backgroundColor: Colors.transparent,
       body: PageScaffold(
         child: Column(
           children: [
             DetailHeader(
-              title: entry?.name ?? '音乐',
-              subtitle: '音乐 · ${(entry?.extension.isEmpty ?? true) ? '音频' : entry!.extension.toUpperCase()}',
+              title: currentLyric.isNotEmpty ? currentLyric : (entry?.name ?? '音乐'),
+              titleWidget: currentLyric.isNotEmpty
+                  ? Align(
+                      alignment: Alignment.centerLeft,
+                      child: MarqueeText(text: currentLyric, style: context.texts.headlineSmall),
+                    )
+                  : null,
+              subtitle: currentLyric.isNotEmpty
+                  ? (entry?.name ?? '')
+                  : '音乐 · ${(entry?.extension.isEmpty ?? true) ? '音频' : entry!.extension.toUpperCase()}',
               actions: [
                 if (hasLyrics)
                   CircleIconButton(
                     icon: _showLyrics ? Icons.album_rounded : Icons.lyrics_rounded,
-                    onTap: () {
-                      setState(() => _showLyrics = !_showLyrics);
-                      if (_showLyrics) {
-                        // 重新进入歌词视图：强制滚回当前行。
-                        _lastLyricLine = -1;
-                        WidgetsBinding.instance.addPostFrameCallback((_) => _maybeScrollLyrics());
-                      }
-                    },
+                    onTap: _toggleView,
                     size: 20,
                   ),
                 // 分享需要 DSM 文件路径；Navidrome 等来源拿不到，按钮不显示。
@@ -294,10 +331,19 @@ class _AudioPlayerPageState extends State<AudioPlayerPage> with SingleTickerProv
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      // 唱机 ↔ 歌词双向点击切换。
                       if (_showLyrics && hasLyrics)
-                        _buildLyrics(c)
+                        GestureDetector(
+                          behavior: HitTestBehavior.translucent,
+                          onTap: _toggleView,
+                          child: _buildLyrics(c),
+                        )
                       else
-                        _buildTurntable(c),
+                        GestureDetector(
+                          behavior: HitTestBehavior.translucent,
+                          onTap: hasLyrics ? _toggleView : null,
+                          child: _buildTurntable(c),
+                        ),
                       // 歌词模式隐藏文件名：歌词区已经占满视觉中心。
                       if (!_showLyrics || !hasLyrics) ...[
                         const SizedBox(height: 22),
@@ -556,30 +602,116 @@ class _AudioPlayerPageState extends State<AudioPlayerPage> with SingleTickerProv
     return SizedBox(
       // 与唱机底座同为 300 高，切换视图时下方进度条不跳动。
       height: _lyricViewport,
-      child: ListView.builder(
-        controller: _lyricScroll,
-        itemCount: lines.length,
-        itemExtent: _lyricItemExtent,
-        padding: const EdgeInsets.symmetric(vertical: (_lyricViewport - _lyricItemExtent) / 2),
-        itemBuilder: (context, i) {
-          final line = lines[i];
-          final isActive = i == active;
-          return Center(
-            child: Text(
-              line.text.isEmpty ? '♪' : line.text,
-              textAlign: TextAlign.center,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: context.texts.bodyMedium?.copyWith(
-                color: isActive ? c.primary : c.textTertiary,
-                fontSize: isActive ? 15 : 13,
-                fontWeight: isActive ? FontWeight.w600 : FontWeight.w400,
+      // 上下渐隐：当前行居中高亮，越靠近上下边缘（被遮盖处）透明度越低。
+      child: ShaderMask(
+        shaderCallback: (rect) => LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: const [
+            Colors.transparent,
+            Colors.white,
+            Colors.white,
+            Colors.transparent,
+          ],
+          stops: const [0.0, 0.32, 0.68, 1.0],
+        ).createShader(rect),
+        blendMode: BlendMode.dstIn,
+        child: ListView.builder(
+          controller: _lyricScroll,
+          itemCount: lines.length,
+          itemExtent: _lyricItemExtent,
+          padding: const EdgeInsets.symmetric(vertical: (_lyricViewport - _lyricItemExtent) / 2),
+          itemBuilder: (context, i) {
+            final line = lines[i];
+            final isActive = i == active;
+            final text = line.text.isEmpty ? '♪' : line.text;
+            return GestureDetector(
+              // 长按选中这一行，弹出复制/分享菜单（长按获胜后不会触发外层的点击切换）。
+              onLongPress: () => _onLyricLongPress(text),
+              behavior: HitTestBehavior.translucent,
+              child: Center(
+                child: Text(
+                  text,
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: context.texts.bodyMedium?.copyWith(
+                    color: isActive ? c.primary : c.textTertiary,
+                    fontSize: isActive ? 15 : 13,
+                    fontWeight: isActive ? FontWeight.w600 : FontWeight.w400,
+                  ),
+                ),
               ),
-            ),
-          );
-        },
+            );
+          },
+        ),
       ),
     );
   }
 
+}
+
+/// 长按歌词行弹出的操作面板：复制 + 系统分享（QQ / 微信等由系统分享面板提供）。
+class _LyricActionsSheet extends StatelessWidget {
+  final String text;
+  final String song;
+  final VoidCallback onCopy;
+  final VoidCallback onShare;
+
+  const _LyricActionsSheet({
+    required this.text,
+    required this.song,
+    required this.onCopy,
+    required this.onShare,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return Container(
+      decoration: BoxDecoration(color: c.surface, borderRadius: const BorderRadius.vertical(top: Radius.circular(26))),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Center(
+                child: Container(width: 38, height: 4, decoration: BoxDecoration(color: c.textTertiary.withValues(alpha: 0.3), borderRadius: BorderRadius.circular(2))),
+              ),
+              const SizedBox(height: 16),
+              Text('选中歌词', style: context.texts.titleSmall?.copyWith(color: c.textSecondary)),
+              const SizedBox(height: 8),
+              Text(
+                song.isEmpty ? text : '$song\n$text',
+                textAlign: TextAlign.center,
+                style: context.texts.bodyLarge,
+              ),
+              const SizedBox(height: 18),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: onCopy,
+                      icon: const Icon(Icons.copy_rounded, size: 18),
+                      label: const Text('复制'),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: onShare,
+                      icon: const Icon(Icons.share_rounded, size: 18),
+                      label: const Text('分享'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }

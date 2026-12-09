@@ -10,6 +10,7 @@ import '../widgets/app_icon_tile.dart';
 import '../widgets/feedback.dart';
 import '../widgets/server_link_dialog.dart';
 import '../widgets/surfaces.dart';
+import '../widgets/source_colors.dart';
 import '../widgets/ui_kit.dart';
 import 'media_server_client.dart';
 import 'video_collection_page.dart';
@@ -218,6 +219,9 @@ class _VideoPageState extends State<VideoPage> {
     required String subtitle,
     required VoidCallback onTap,
   }) {
+    // 与相册页一致：统一配色开启时用全局主题色，且此处可能在弹窗回调里调用，只能用 read。
+    final appState = context.read<AppState>();
+    final effectiveColors = sourceOptionColors(appState.accentColor, colors, unifyAccent: appState.unifyAccent);
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: SoftCard(
@@ -232,9 +236,9 @@ class _VideoPageState extends State<VideoPage> {
                     width: 44,
                     height: 44,
                     decoration: BoxDecoration(
-                      gradient: LinearGradient(colors: colors),
+                      gradient: LinearGradient(colors: effectiveColors),
                       borderRadius: BorderRadius.circular(14),
-                      boxShadow: [BoxShadow(color: colors.last.withValues(alpha: 0.25), blurRadius: 12, offset: const Offset(0, 5))],
+                      boxShadow: [BoxShadow(color: effectiveColors.last.withValues(alpha: 0.25), blurRadius: 12, offset: const Offset(0, 5))],
                     ),
                     child: Icon(icon ?? Icons.video_library_rounded, size: 22, color: Colors.white),
                   ),
